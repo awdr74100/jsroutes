@@ -1,0 +1,10 @@
+/dist/
+/jsroutes
+/bench/realworld/work/
+*.test
+*.out
+.DS_Store
+/jsroutes.exe
+/bench/clients/dist/
+/bench/clients/work/
+node_modules/

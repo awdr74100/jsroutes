@@ -1,0 +1,44 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests",
+    "group:allNonMajor",
+    ":semanticCommitTypeAll(chore)",
+    ":semanticCommitScope(deps)"
+  ],
+  "minimumReleaseAge": "1 day",
+  "configMigration": false,
+  "packageRules": [
+    {
+      "description": "A Go module update ships in the binary: a fix, so that it is released.",
+      "matchManagers": [
+        "gomod"
+      ],
+      "semanticCommitType": "fix"
+    }
+  ],
+  "postUpdateOptions": [
+    "gomodTidy",
+    "gomodUpdateImportPaths"
+  ],
+  "customManagers": [
+    {
+      "description": "The tool versions the workflows pin, beside the action that runs them.",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/.+\\.ya?ml$/",
+        "/^Taskfile\\.yml$/"
+      ],
+      "matchStrings": [
+        "uses: (?<depName>golangci/golangci-lint)-action@[^\\n]+\\n\\s+with:\\n\\s+version: (?<currentValue>v[0-9.]+)",
+        "uses: (?<depName>goreleaser/goreleaser)-action@[^\\n]+\\n\\s+with:\\n\\s+version: (?<currentValue>v[0-9.]+)",
+        "uses: (?<depName>orhun/git-cliff)-action@[^\\n]+\\n\\s+with:\\n\\s+version: (?<currentValue>v[0-9.]+)",
+        "uses: (?<depName>zizmorcore/zizmor)-action@[^\\n]+\\n\\s+with:\\n(?:\\s+[a-z-]+: [^\\n]+\\n)*?\\s+version: (?<currentValue>[0-9.]+)",
+        "go run (?<depName>github\\.com/[^@\\s]+)@(?<currentValue>v[0-9.]+)"
+      ],
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v?(?<version>.+)$"
+    }
+  ]
+}

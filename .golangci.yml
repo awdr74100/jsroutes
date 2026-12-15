@@ -1,0 +1,102 @@
+# Quality rules for a codebase largely written by coding agents. The aim is
+# to stop the mistakes an agent makes when no one is looking — a silenced check, a
+# swallowed error, a leaked resource, a function that grows without bound — without
+# spending its time on style opinions.
+#
+# Changing this file changes the project's quality bar: do it deliberately and in
+# its own commit, never to make a failing check pass.
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: standard # errcheck, govet, ineffassign, staticcheck, unused
+  enable:
+    # Errors and control flow
+    - errorlint # errors.Is/As and %w, so wrapped errors keep matching
+    - nilerr # returning nil while holding a non-nil error
+    - nilnesserr
+    - exhaustive # a switch over an enum must say what happens to every value
+    - copyloopvar
+    - durationcheck
+    - makezero
+    - wastedassign
+    - reassign
+    - predeclared # do not shadow cap, max, len, ...
+    # Resources and context
+    - bodyclose # HTTP response bodies must be closed
+    - noctx # outbound requests must carry a context
+    - contextcheck # a context must be passed on, not replaced
+    # Security
+    - gosec
+    - bidichk # no bidirectional-control characters hiding in source
+    - forbidigo # architecture rules as mechanical checks (see settings)
+    # Maintainability
+    - gocognit # see settings: functions must stay readable
+    - revive # style / best-practice
+    - misspell
+    - unconvert
+    - unparam
+    - usestdlibvars
+    - intrange # range over an integer instead of a C-style counting loop
+    - perfsprint # prefer strconv / errors.New / concatenation over fmt.Sprintf
+    - modernize # modern idioms: any, slices/maps helpers, min/max, strings.Cut
+    - nolintlint # a suppression must name its linter and say why
+    - godot # a doc comment is a sentence, as pkg.go.dev shows it
+    - godoclint # godoc's conventions: a doc names what it documents, a package has one
+  settings:
+    revive:
+      rules:
+        - name: exported
+          disabled: true # godoclint holds the docs to godoc's conventions
+        - name: package-comments
+          disabled: true # likewise
+    godot:
+      scope: declarations
+    # Every rule: a doc names what it documents, every exported name has one,
+    # a package has one doc, lines fit pkg.go.dev, deprecations say so.
+    godoclint:
+      default: all
+    nolintlint:
+      allow-unused: false
+      require-specific: true
+      require-explanation: true
+    exhaustive:
+      default-signifies-exhaustive: true
+    gocognit:
+      min-complexity: 30
+    gosec:
+      excludes:
+        - G304 # "file path from a variable": the CLI opens the paths its user names
+        - G703 # the same, found by taint analysis
+    forbidigo:
+      analyze-types: true
+      forbid:
+        # Every outbound request needs an explicit client: one with timeouts and a
+        # context. The package-level helpers and
+        # the default client have none of these.
+        - pattern: ^http\.(Get|Head|Post|PostForm)$
+          pkg: ^net/http$
+          msg: use an explicit http.Client; package-level helpers have no timeout
+        - pattern: ^http\.(DefaultClient|DefaultTransport)$
+          pkg: ^net/http$
+          msg: use an explicit http.Client; the default client has no timeout
+  exclusions:
+    rules:
+      # Test fixtures include deliberately weak servers; findings there are the point.
+      - path: _test\.go
+        linters:
+          - gosec
+
+formatters:
+  enable:
+    - gofumpt
+    - gci
+  settings:
+    gci:
+      # Three import groups: stdlib, third-party, then this module.
+      sections:
+        - standard
+        - default
+        - localmodule

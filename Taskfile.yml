@@ -1,0 +1,80 @@
+# https://taskfile.dev - the checks CI runs, runnable here. bench and
+# release run shell scripts: on Windows, from WSL or Git Bash.
+version: "3"
+
+vars:
+  # the same versions CI runs; Renovate keeps both up to date
+  LINT: go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+
+tasks:
+  check:
+    desc: Everything CI checks
+    cmds:
+      - task: fmt:check
+      - go mod tidy -diff
+      - task: lint
+      - go test ./...
+      - go test -race ./...
+      - go build -o {{if eq OS "windows"}}NUL{{else}}/dev/null{{end}} ./cmd/jsroutes
+
+  workflows:
+    desc: Lint the workflows and the release configuration, as CI does
+    cmds:
+      - go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+      - zizmor --offline .github/workflows
+      - go run github.com/goreleaser/goreleaser/v2@v2.20.6 check
+
+  fmt:
+    desc: Format the tree in place
+    cmds:
+      - "{{.LINT}} fmt"
+
+  fmt:check:
+    desc: Fail if any file is not formatted
+    cmds:
+      - "{{.LINT}} fmt --diff"
+
+  lint:
+    desc: Lint, documentation conventions included
+    cmds:
+      - "{{.LINT}} run"
+
+  test:
+    desc: Run the tests, and again under the race detector
+    cmds:
+      - go test ./...
+      - go test -race ./...
+
+  build:
+    desc: Build the command into ./jsroutes
+    cmds:
+      - go build -trimpath -o jsroutes{{exeExt}} ./cmd/jsroutes
+
+  bench:
+    desc: Build the RealWorld and client corpora (needs Docker) and score jsroutes on both
+    cmds:
+      - task: bench:realworld
+      - task: bench:clients
+
+  bench:realworld:
+    desc: Seven front ends of one app, scored against the API calls in their source
+    cmds:
+      - bench/realworld/build.sh
+      - python3 -I bench/realworld/score.py
+
+  bench:clients:
+    desc: One module per HTTP client library, built with Vite and webpack
+    cmds:
+      - bench/clients/build.sh
+      - python3 -I bench/clients/score.py
+
+  bench:apps:
+    desc: Real open-source apps in Docker, scored against their OpenAPI documents (about 45 minutes)
+    cmds:
+      - bench/apps/run.sh
+
+  release:
+    desc: Cut a release - pick the version, write the changelog, tag; pushing is asked
+    interactive: true
+    cmds:
+      - scripts/release.sh
