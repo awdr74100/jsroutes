@@ -1,0 +1,110 @@
+package jsroutes
+
+import (
+	"fmt"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// TestResolve_Linear runs inputs that were once quadratic in linear time.
+func TestResolve_Linear(t *testing.T) {
+	rep, seq := strings.Repeat, func(n int, f func(i int) string) string {
+		var b strings.Builder
+		for i := range n {
+			b.WriteString(f(i))
+		}
+		return b.String()
+	}
+	wrappers := func(calls string) string {
+		var b strings.Builder
+		b.WriteString(`const B="/api";function g0(p){return fetch(B+p)}`)
+		for l := 1; l < 5; l++ {
+			fmt.Fprintf(&b, "function g%d(p){", l)
+			for k := range 10 {
+				fmt.Fprintf(&b, `g%d(p+"/s%d");`, l-1, k)
+			}
+			b.WriteString("}")
+		}
+		return b.String() + calls
+	}
+	for _, c := range []struct {
+		name, src string
+		mb        uint64 // allocation limit in MB, where allocation is the cost
+	}{
+		{"nested functions", rep("function f(a){", 20000) + rep("}", 20000), 0},
+		{"nested functions sending", `const B="/api";` + rep("function f(a){fetch(B+a);", 2000) + rep("}", 2000), 0},
+		{"nested arrows", rep("(a)=>", 40000) + "1", 0},
+		{"nested classes", rep("class A{m(){", 20000) + rep("}}", 20000), 0},
+		{"a name used deep inside", `const B="/api";` + rep("function f(a){", 2000) + rep(`fetch(B+"/x");`, 100) + rep("}", 2000), 0},
+		{"nested destructuring", rep("[", 40000) + "a" + rep("]=1", 40000), 0},
+		{"one object of many addresses", "$.ajax({" + seq(20000, func(i int) string { return fmt.Sprintf(`url:"/r%d",`, i) }) + "})", 0},
+		{"nested request options", rep(`fetch("/a/b",{`, 20000) + rep("}", 20000), 0},
+		{"wrappers called with many arguments", wrappers(seq(400, func(i int) string { return fmt.Sprintf(`g4("/x%d");`, i) })), 0},
+		{"a long string used many times", `const B="/` + rep("a", 1<<20) + `";` + rep(`fetch(B+"/x");`, 1000), 100},
+		{"a long address sent many times", `const B="/` + rep("a", 1<<20) + `";` + rep(`fetch(B);`, 1000), 0},
+		{"a long template used many times", "function F(){const B=`${\"/" + rep("a", 1<<20) + "\"}/v`;" + rep(`fetch(B+"/x");`, 1000) + "}", 0},
+		{"opening parentheses", rep("(", 1<<20), 0},
+		{"nested groups", "x=" + rep("(a+", 300000) + "a" + rep(")", 300000), 0},
+		{"request objects in one argument", "f(0," + rep(`r({url:"/a"})+`, 64000) + "0)", 0},
+		{"request objects in a chain of conditions", "f(e=>a" + rep(`&&r({url:"/a"})`, 64000) + ")", 0},
+		{"request objects in a later argument", `fetch("/x",` + rep(`g({path:"/a",method:"post"}),`, 40000) + "0)", 0},
+		{"defaults calling each other", `const B="/api";` + seq(40000, func(i int) string { return fmt.Sprintf("function g%d(p=g%d()){return fetch(B+p)}", i, i+1) }), 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var m0, m1 runtime.MemStats
+			runtime.ReadMemStats(&m0)
+			start := time.Now()
+			Resolve(t.Context(), []Script{{URL: site + "a.js", Source: c.src}}, nil)
+			d := time.Since(start)
+			runtime.ReadMemStats(&m1)
+			if mb := (m1.TotalAlloc - m0.TotalAlloc) >> 20; c.mb > 0 && mb > c.mb {
+				t.Errorf("%d KB read with %d MB", len(c.src)>>10, mb)
+			}
+			if !raceOn && d > 1500*time.Millisecond {
+				t.Errorf("%d KB read in %v", len(c.src)>>10, d)
+			}
+		})
+	}
+}
+
+// TestResolve_Cycles leaves cyclic names unknown, whatever the read order.
+func TestResolve_Cycles(t *testing.T) {
+	for _, src := range []string{
+		`b="/api"+b;fetch(b+"/x/y")`,
+		`const B="/xa"+C;const C="/ya"+B;fetch(B+"/za");fetch(C+"/zb")`,
+		`const B="/xa"+C;const C="/ya"+B;function g(p=B,q=C){fetch(p+"/za");fetch(q+"/zb")}g()`,
+		`const B="/xa"+C;const C="/ya"+B;function g({p=B,q=C}){fetch(p+"/za");fetch(q+"/zb")}g({})`,
+	} {
+		for range 20 {
+			if res := Resolve(t.Context(), []Script{{URL: site + "a.js", Source: src}}, nil); len(res.Routes) != 0 || len(res.Fragments) != 0 {
+				t.Fatalf("%s: %+v %q", src, res.Routes, res.Fragments)
+			}
+		}
+	}
+	// a name that uses a name from a cycle keeps what it knows
+	got, _ := run(t, `a.js: const B="/xa"+C;const C="/ya"+B;const D="/api/v1";fetch(D+"/users/"+B)`)
+	if !slices.Equal(got, []string{"GET /api/v1/users/{x}"}) {
+		t.Errorf("got %q", got)
+	}
+}
+
+// TestResolve_BudgetKeepsWhatCameFirst leaves work past the budget unread.
+func TestResolve_BudgetKeepsWhatCameFirst(t *testing.T) {
+	src := `const B="/api";function w(p){return fetch(B+p)}w("/first");` +
+		strings.Repeat("function f(a){", 3000) + strings.Repeat("}", 3000)
+	got, _ := run(t, "a.js: "+src)
+	if !slices.Contains(got, "GET /api/first") {
+		t.Errorf("got %q", got)
+	}
+}
+
+// TestResolve_FieldsOfTheirOwnClass keeps nested classes' fields apart.
+func TestResolve_FieldsOfTheirOwnClass(t *testing.T) {
+	got, _ := run(t, `a.js: class A{b="/api";m(){class C{n(){this.b=q()}};return this.h.get(this.b+"/users")}}`)
+	if !slices.Equal(got, []string{"GET /api/users"}) {
+		t.Errorf("got %q", got)
+	}
+}

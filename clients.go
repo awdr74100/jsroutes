@@ -1,0 +1,1238 @@
+package jsroutes
+
+import (
+	"regexp"
+	"slices"
+	"strings"
+)
+
+// HTTP clients with a base URL. A library's global client gets one through
+// client.defaults.baseURL = base; an instance gets one through
+// name = client.create({baseURL: base}), or prefixUrl and baseUrl in other
+// libraries. A request through such a client (name.get(path),
+// name({url: path}), name.request({url: path})) goes to the base joined
+// with the path, unless the path is a full URL. A client is identified by
+// its definition, followed through imports, not by the local name a
+// module gives it.
+
+var baseKeys = map[string]bool{"baseURL": true, "baseUrl": true, "prefixUrl": true, "prefix": true}
+
+// clientsOf returns the base URLs of the clients the scripts create, by
+// client key.
+func (r *resolver) clientsOf(files []*file) map[string][]string {
+	out := map[string][]string{}
+	r.poisoned = map[string]bool{}
+	parents := map[string]string{}
+	for _, f := range files {
+		for i := range len(f.ts) {
+			if r.ctx.Err() != nil {
+				return out
+			}
+			r.collectClient(f, i, out, parents)
+		}
+	}
+	// an instance made with no base of its own takes its maker's:
+	// axios.create() copies axios.defaults
+	for range maxDepth {
+		for child, parent := range parents {
+			switch {
+			case r.poisoned[parent]:
+				r.poisoned[child] = true
+			case out[child] == nil && out[parent] != nil:
+				out[child] = out[parent]
+				r.written[child] = r.written[parent]
+			}
+		}
+	}
+	// a base set to an unknown value could be anything, so no route goes
+	// through that client
+	for key := range r.poisoned {
+		delete(out, key)
+	}
+	return out
+}
+
+// clientSetAt reads a client given a base at i, returning its key, its
+// base and how the base is written. It recognizes
+// client.defaults.baseURL = base, and name = client.create({baseURL:
+// base}), including a class field set that way.
+//
+// A client set up with a base key whose value is unknown comes back with a
+// key and no base. One made by x.create() with no base of its own comes
+// back with no base and the key of x, its maker.
+func (r *resolver) clientSetAt(f *file, i int) (key string, base []string, w *baseForm, maker string) {
+	u := f.unitAt(i)
+	names, j := memberPath(f, i)
+	if n := len(names); n >= 3 && names[n-2] == "defaults" && baseKeys[names[n-1]] && f.at(j).p("=") {
+		end := exprEnd2(f, j+1, len(f.ts))
+		return r.receiver(u, names[:n-2], i), r.expression(u, f, j+1, end, i, 0), baseFormAt(u, f, j+1, end), ""
+	}
+	if len(names) != 1 || !f.at(j).p("=") {
+		return "", nil, nil, ""
+	}
+	// created by a call, the last one in the assigned expression, whatever
+	// is called (including a function a bundle inlined), given a base:
+	// x.create({baseURL}), createClient({baseUrl}), new C({prefix}), or
+	// just an address: wretch("/api")
+	rhsEnd := exprEnd2(f, j+1, len(f.ts))
+	k := int(f.pair[max(rhsEnd-1, 0)])
+	if !f.at(rhsEnd-1).p(")") || k <= j+1 || topLevel(f.ts, j+1, rhsEnd, "?") >= 0 || arrowAt(f, j+1) {
+		return "", nil, nil, "" // a function is not a client, and neither is a choice of two
+	}
+	if callee := f.at(k - 1); callee.k == kID && (methods[callee.v] != "" || callee.v == "fetch" || callee.v == "$fetch") {
+		return "", nil, nil, "" // a request, not a client: x = api.get("/users")
+	}
+	whole := f.at(k+1).p("{") && f.closing(k+1) == rhsEnd-2
+	if whole || k+2 == rhsEnd {
+		var found bool
+		if whole {
+			base, w, found = r.objectBase(u, f, k+1)
+		}
+		key := r.clientKey(f, u, i)
+		if !found {
+			if f.at(k-1).id("create") && f.at(k-2).p(".") {
+				// x.create({timeout}) or x.create(): x's base, if it has one
+				names, start := pathBefore(f, k-3)
+				return key, nil, nil, r.receiver(u, names, start)
+			}
+			return "", nil, nil, ""
+		}
+		return key, base, w, ""
+	}
+	end := rhsEnd - 1
+	if exprEnd2(f, k+1, end) != end || holdsFunction(f, k+1, end) {
+		return "", nil, nil, ""
+	}
+	base = r.expression(u, f, k+1, end, i, 0)
+	if len(base) == 0 || !addresses(base) {
+		return "", nil, nil, ""
+	}
+	return r.clientKey(f, u, i), base, baseFormAt(u, f, k+1, end), ""
+}
+
+// baseForm records how a client's base is written when it is one literal
+// or one name. Once the client sends a route, that literal or name is
+// part of a route, not a route of its own.
+type baseForm struct {
+	literal string
+	name    memoKey
+	isName  bool
+	expr    *file // or an expression - a concatenation, a template - at lo
+	lo      int
+}
+
+func baseFormAt(u *unit, f *file, lo, hi int) *baseForm {
+	if hi <= lo {
+		return nil
+	}
+	t := f.at(lo)
+	if hi == lo+1 {
+		if s, ok := literalKey(t); ok {
+			if t.k == kTpl {
+				return &baseForm{literal: s, expr: f, lo: lo} // a template is both
+			}
+			return &baseForm{literal: s}
+		}
+		if t.k == kID {
+			if o := u.owner(t.v); o != nil {
+				return &baseForm{name: memoKey{u: o, name: t.v}, isName: true}
+			}
+			return nil
+		}
+	}
+	return &baseForm{expr: f, lo: lo}
+}
+
+// optionBase returns the base set in a request's own options: {baseURL:
+// API}. A verb that sends data takes its body second and its options
+// third - x.post(url, body, options) - and a body that holds a base key
+// holds data, unless it is all options: ky.post(url, {prefixUrl, json}).
+func (r *resolver) optionBase(u *unit, f *file, i, end int) (base []string, found bool) {
+	if f.at(end).p(",") && dataVerb(f, i) {
+		second := exprEnd2(f, end+1, f.closing(int(f.encl[i])))
+		switch {
+		case f.at(second).p(",") && f.at(second+1).p("{"):
+			base, _, found = r.objectBase(u, f, second+1)
+		case f.at(end+1).p("{") && allOptions(f, end+1) && optionsBeyondBase(f, end+1):
+			base, _, found = r.objectBase(u, f, end+1)
+		}
+		return base, found
+	}
+	switch {
+	case f.at(end).p(",") && f.at(end+1).p("{"):
+		base, _, found = r.objectBase(u, f, end+1)
+	case f.at(i-1).p(":") && f.at(i-2).id("url"):
+		// a request described whole: {url, baseURL}
+		if e := int(f.encl[i]); e >= 0 && f.ts[e].p("{") {
+			// read once per object: one object can hold many addresses
+			k := objectPos{f, e}
+			c, ok := r.ownBases[k]
+			if !ok {
+				c.base, _, c.found = r.objectBase(u, f, e)
+				r.ownBases[k] = c
+			}
+			base, found = c.base, c.found
+		}
+	}
+	return base, found
+}
+
+// dataVerb reports whether the address at i is the first argument of a
+// verb that sends data: x.post, x.put, x.patch.
+func dataVerb(f *file, i int) bool {
+	if !f.at(i-1).p("(") || !f.at(i-3).p(".") && !f.at(i-3).p("?.") {
+		return false
+	}
+	switch methods[f.at(i-2).v] {
+	case "POST", "PUT", "PATCH":
+		return true
+	}
+	return false
+}
+
+// optionsBeyondBase reports whether the object at open sets an option that
+// is not a base: a body of {prefix} alone is data, {prefixUrl, json} is
+// options.
+func optionsBeyondBase(f *file, open int) bool {
+	return slices.ContainsFunc(objectKeys(f, open), func(k string) bool { return !baseKeys[k] })
+}
+
+type objectPos struct {
+	f    *file
+	open int
+}
+
+type ownBase struct {
+	base  []string
+	found bool
+}
+
+// unread reports whether the receiver of the request at i is a client
+// whose base is unknown: given a base set to a value that cannot be read
+// (on a name, this.http or a prototype), or bound to a value built with
+// options or a choice (x.create({...}), new C({...}), a ? b : c), or
+// bound more than once. A path sent through it goes to an unknown base.
+// A library's own object, imported or global, given no base is not such
+// a client.
+func (r *resolver) unread(f *file, i int) bool {
+	if r.rewriteUnknown && serviceRequest(f, i) {
+		return true // the scripts rewrite such requests in a way not read
+	}
+	if base, found := r.madeAt(f.unitAt(i), f, i); found {
+		return base == nil
+	}
+	names, at := clientAt(f, i)
+	if len(names) == 0 {
+		return false
+	}
+	if r.poisoned[r.clientKeyOf(f.unitAt(at), names, at)] {
+		return true
+	}
+	if names[0] == "this" {
+		return false
+	}
+	o := f.unitAt(at).owner(names[0])
+	if o == nil {
+		return false
+	}
+	if imp, ok := o.imports[names[0]]; ok && imp.mod != "" {
+		return r.unreadExport(imp, names[1:])
+	}
+	return unreadBinding(o, names[0])
+}
+
+// unreadBinding reports whether name, as bound in u, is a client whose
+// base was given in a form this package did not read: its binding holds a
+// base key (baseURL, prefix, ...) or a spread that may carry one - in the
+// object it is made from, in a branch of a choice, or in an object bound to
+// a name it is made from.
+// Without such a key the name is no client with a base, and a path sent
+// through it is relative to the page. A name bound more than once is
+// unread: which binding a request goes through cannot be told.
+func unreadBinding(u *unit, name string) bool {
+	switch u.bound[name] {
+	case 0, 1:
+	default:
+		return true
+	}
+	sp, ok := u.names[name]
+	switch {
+	case ok:
+		return holdsBase(u, sp, 0)
+	case u.fn && (slices.Contains(u.params, name) || slices.Contains(u.def.names, name)):
+		return !fetchParam(u, name) // a parameter may be any client, base and all
+	}
+	return false // destructured from a value: no base is shown
+}
+
+// holdsBase reports whether the expression at sp holds a base key, or
+// names an object bound in u that does, one level deep.
+func holdsBase(u *unit, sp span, depth int) bool {
+	ts := u.f.ts
+	for j := sp.lo; j < sp.hi && j < len(ts); j++ {
+		t := ts[j]
+		if e := u.f.encl[j]; e < 0 || !u.f.ts[e].p("{") || u.f.at(int(e)-1).p(":") {
+			// not in an object, or in one that is a member's value, as
+			// headers are: no base there
+		} else if _, _, ok := baseKeyAt(u.f, j); ok {
+			return true
+		} else if t.p("...") {
+			return true // a spread may carry a base
+		}
+		if depth == 0 && t.k == kID && (u.f.at(j-1).p("(") || u.f.at(j-1).p(",")) {
+			if o := u.f.unitAt(j).owner(t.v); o != nil && o.bound[t.v] == 1 {
+				s, ok := o.names[t.v]
+				if !ok {
+					s, ok = o.tally.value[t.v]
+				}
+				if ok && holdsBase(o, s, depth+1) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// unreadExport is unread for an imported name: for a module in the
+// scripts, the export's own binding decides; a module id shared by two
+// builds is unknown; a module that was not read belongs to a library.
+func (r *resolver) unreadExport(imp imported, rest []string) bool {
+	mod, name := imp.mod, imp.name
+	if imp.ns {
+		if len(rest) == 0 {
+			return false
+		}
+		name = rest[0]
+	}
+	for range maxDepth {
+		if r.dup[mod] {
+			return true
+		}
+		m, ok := r.units[mod]
+		if !ok {
+			return false
+		}
+		e, ok := m.exports[name]
+		switch {
+		case !ok || e.isValue:
+			return false
+		case e.mod != "":
+			mod, name = e.mod, e.name
+			continue
+		}
+		return unreadBinding(m, e.local)
+	}
+	return true
+}
+
+// addresses reports whether every value is an API address: a
+// root-relative path or a full URL that names something (not the bare
+// root, which is also a string separator) and is not a static file.
+func addresses(vals []string) bool {
+	for _, v := range vals {
+		path := v
+		if rest, ok := strings.CutPrefix(v, "https://"); ok {
+			path = "/" + strings.SplitN(rest, "/", 2)[len(strings.SplitN(rest, "/", 2))-1]
+		} else if rest, ok := strings.CutPrefix(v, "http://"); ok {
+			path = "/" + strings.SplitN(rest, "/", 2)[len(strings.SplitN(rest, "/", 2))-1]
+		} else if !strings.HasPrefix(v, "/") {
+			return false
+		}
+		if !strings.HasPrefix(v, "http") && !letters.MatchString(path) || staticFile.MatchString(path) {
+			return false
+		}
+	}
+	return true
+}
+
+// staticFile matches a segment that names a file a page loads, which is
+// never a route or a client's base.
+var staticFile = regexp.MustCompile(`(?i)\.(png|jpe?g|gif|svg|ico|webp|avif|bmp|css|map|woff2?|ttf|otf|eot|mp4|webm|mp3|wav|pdf|js|mjs|html?|txt|xml)$`)
+
+// arrowAt reports whether an arrow function starts at i: x => ...,
+// (a, b) => ..., or async ... => ....
+func arrowAt(f *file, i int) bool {
+	if f.at(i).id("async") {
+		i++
+	}
+	switch {
+	case f.at(i).k == kID && f.at(i+1).p("=>"):
+		return true
+	case f.at(i).p("("):
+		return f.at(f.closing(i) + 1).p("=>")
+	}
+	return false
+}
+
+// holdsFunction reports whether lo..hi contains a function: such an
+// argument is code, not an address.
+func holdsFunction(f *file, lo, hi int) bool {
+	for j := lo; j < hi; j++ {
+		if f.ts[j].p("=>") || f.ts[j].id("function") {
+			return true
+		}
+	}
+	return false
+}
+
+// collectClient records a client set up at i in out, or in poisoned if
+// its base is overwritten with an unknown value.
+func (r *resolver) collectClient(f *file, i int, out map[string][]string, parents map[string]string) {
+	member := f.at(i-1).p(".") || f.at(i-1).p("?.")
+	if f.ts[i].k != kID || member && !f.at(i-1).p(".") || member && !f.at(i-2).id("this") && !shared(f, i) {
+		return // a member, except this.name and a property every instance shares
+	}
+	if member && f.at(i-2).id("this") && f.at(i+1).p("=") {
+		// this.name set here, to whatever: not a property every instance
+		// shares through its prototype
+		r.thisSet[r.receiver(f.unitAt(i), []string{"this", f.at(i).v}, i)] = true
+	}
+	key, base, w, maker := r.clientSetAt(f, i)
+	if key == "" {
+		key, base = r.interceptorBase(f, i)
+	}
+	if maker != "" {
+		if key != "" {
+			parents[key] = maker
+		}
+		return
+	}
+	if key != "" && (base == nil || out[key] != nil && strings.HasPrefix(key, thisKey(f, ""))) {
+		// unknown, or set on this outside a class more than once: which
+		// function's this a request goes through cannot be told
+		r.poisoned[key] = true
+	}
+	if key != "" && base != nil {
+		out[key] = capped(append(out[key], base...))
+		if w != nil {
+			r.written[key] = append(r.written[key], *w)
+		}
+	}
+}
+
+// interceptorBase reads a client whose base is set by its request
+// interceptor, api.interceptors.request.use(c => (c.baseURL = "/api",
+// c)), and returns its key and base.
+func (r *resolver) interceptorBase(f *file, i int) (string, []string) {
+	if f.at(i-1).p(".") || f.at(i-1).p("?.") {
+		return "", nil // read from the start of its path: this.http.interceptors...
+	}
+	names, j := memberPath(f, i)
+	n := len(names)
+	if n < 4 || names[n-3] != "interceptors" || names[n-2] != "request" || names[n-1] != "use" || !f.at(j).p("(") {
+		return "", nil
+	}
+	recv := names[:n-3]
+	body := j + 1
+	if f.at(body).p("(") && f.at(body+1).id("function") {
+		body++ // use((function(e){...})), as a bundle writes it
+	}
+	var param string
+	switch {
+	case f.at(body).k == kID && f.at(body+1).p("=>"):
+		param = f.at(body).v
+	case f.at(body).p("(") && f.at(body+1).k == kID && f.at(body+2).p(")") && f.at(body+3).p("=>"),
+		f.at(body).id("function") && f.at(body+1).p("(") && f.at(body+2).k == kID && f.at(body+3).p(")"):
+		param = f.at(body + 1 + b2i(f.at(body).id("function"))).v
+	default:
+		return "", nil
+	}
+	fn := functionBody(f, body)
+	end := f.closing(j)
+	key := r.receiver(f.unitAt(i), recv, i)
+	for k := body; k < end; k++ {
+		prop, at, ok := configWrite(f, k, param)
+		switch {
+		case ok && baseKeys[prop] && f.at(at).p("="):
+			if conditional(f, k, fn) {
+				return key, nil // a base for some requests: which, is not read
+			}
+			stop := exprEnd2(f, at+1, end)
+			return key, r.expression(f.unitAt(k), f, at+1, stop, k, 0)
+		case ok && (prop == "url" || prop == "method"):
+			// the request's address or method rewritten: how is not read,
+			// so its routes are not known
+			return key, nil
+		case f.at(k).p("{") && objectOpen(f, k) && configObject(f, k, fn, param):
+			// ({...c, baseURL}), return {...c, baseURL}, Object.assign(c, {baseURL})
+			if base, _, found := r.objectBase(f.unitAt(k), f, k); found {
+				if conditional(f, k, fn) {
+					return key, nil
+				}
+				return key, base
+			}
+		}
+	}
+	return "", nil
+}
+
+// configWrite reads a write to the interceptor's config at k: c.name = or
+// c["name"] =, also +=. It returns the property and where the operator is.
+func configWrite(f *file, k int, param string) (string, int, bool) {
+	if !f.at(k).id(param) || f.at(k-1).p(".") {
+		return "", 0, false
+	}
+	switch {
+	case f.at(k+1).p(".") && f.at(k+2).k == kID && (f.at(k+3).p("=") || f.at(k+3).p("+=")):
+		return f.at(k + 2).v, k + 3, true
+	case f.at(k+1).p("[") && f.at(k+2).k == kStr && f.at(k+3).p("]") && (f.at(k+4).p("=") || f.at(k+4).p("+=")):
+		return f.at(k + 2).v, k + 4, true
+	}
+	return "", 0, false
+}
+
+// functionBody returns where the body of the function starting at k
+// opens: the brace of a block, or the first token of an arrow's
+// expression.
+func functionBody(f *file, k int) int {
+	if f.at(k).id("function") {
+		return f.closing(k+1) + 1
+	}
+	for ; k < len(f.ts); k++ {
+		if f.at(k).p("=>") {
+			return k + 1
+		}
+	}
+	return k
+}
+
+// conditional reports whether what is written at k is written only on a
+// condition: inside a block or branch of the function body at fn, or as
+// an if's statement, a choice's branch or one side of && or ||.
+func conditional(f *file, k, fn int) bool {
+	for e := int(f.encl[k]); e > fn; e = int(f.encl[e]) {
+		if f.ts[e].p("{") && !objectOpen(f, e) {
+			return true // a block of its own: if, else, a loop
+		}
+		if f.ts[e].p("(") && f.at(e-1).k == kID {
+			break // a call's argument: Object.assign(c, {...})
+		}
+	}
+	switch prev := f.at(statementStart(f, k) - 1); {
+	case prev.p(")"):
+		open := int(f.pair[statementStart(f, k)-1])
+		return open >= 0 && (f.at(open-1).id("if") || f.at(open-1).id("while") || f.at(open-1).id("for"))
+	case prev.id("else"), prev.p("?"), prev.p(":"), prev.p("&&"), prev.p("||"), prev.p("??"):
+		return true
+	}
+	return false
+}
+
+// statementStart returns where the expression holding k begins at its own
+// level: after the ;, {, (, comma or keyword before it.
+func statementStart(f *file, k int) int {
+	for j := k - 1; j >= 0; j-- {
+		t := f.ts[j]
+		switch {
+		case t.p(")") || t.p("]") || t.p("}"):
+			if int(f.pair[j]) < 0 || f.ts[j].p("}") && !objectOpen(f, int(f.pair[j])) {
+				return j + 1
+			}
+			if t.p(")") {
+				if open := int(f.pair[j]); f.at(open-1).id("if") || f.at(open-1).id("while") || f.at(open-1).id("for") {
+					return j + 1
+				}
+			}
+			j = int(f.pair[j])
+		case t.p(";") || t.p("{") || t.p("(") || t.p(",") || t.p("=>") || t.id("return") || t.id("else"):
+			return j + 1
+		case t.p("?") || t.p(":") || t.p("&&") || t.p("||") || t.p("??"):
+			return j + 1
+		}
+	}
+	return 0
+}
+
+// configObject reports whether the object at k is the interceptor's
+// config as it hands it on: what the function returns - its arrow's
+// expression, or after return - or what is assigned onto the config with
+// Object.assign(c, {...}). An object written into the config's data or
+// headers is not.
+func configObject(f *file, k, fn int, param string) bool {
+	prev := f.at(k - 1)
+	switch {
+	case prev.id("return"):
+		return true
+	case k == fn, prev.p("(") && k-1 == fn:
+		return true // c => ({...c, baseURL})
+	case prev.p(",") && f.at(k-2).id(param) && f.at(k-3).p("(") && f.at(k-4).id("assign") && f.at(k-5).p("."):
+		return true // Object.assign(c, {...})
+	}
+	return false
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// memberPath reads a.b.c at i and returns its names and end.
+func memberPath(f *file, i int) ([]string, int) {
+	if f.at(i).k != kID {
+		return nil, i
+	}
+	names := []string{f.at(i).v}
+	j := i + 1
+	for (f.at(j).p(".") || f.at(j).p("?.")) && f.at(j+1).k == kID {
+		names = append(names, f.at(j+1).v)
+		j += 2
+	}
+	return names, j
+}
+
+// objectBase returns the client base the object at open sets, how it is
+// written, and whether it sets one at all: a base it sets to an unknown
+// value comes back nil and found.
+func (r *resolver) objectBase(u *unit, f *file, open int) (base []string, w *baseForm, found bool) {
+	end := f.closing(open)
+	for j := open + 1; j < end; j = exprEnd2(f, j, end) + 1 {
+		lo, key, ok := baseKeyAt(f, j)
+		if !ok || int(f.encl[j]) != open {
+			continue
+		}
+		stop := exprEnd2(f, lo, end)
+		base = r.expression(u, f, lo, stop, j, 0)
+		if key == "prefix" && !addresses(base) {
+			return nil, nil, false // a prefix of something other than an address, such as keys or names
+		}
+		return base, baseFormAt(u, f, lo, stop), true
+	}
+	return nil, nil, false
+}
+
+// baseKeyAt reports whether a property with a base key starts at j:
+// baseURL: v, "baseURL": v, ["baseURL"]: v, or the shorthand {baseURL}.
+// It returns where its value starts and the key.
+func baseKeyAt(f *file, j int) (int, string, bool) {
+	t := f.at(j)
+	switch {
+	case (t.k == kID || t.k == kStr) && baseKeys[t.v] && f.at(j+1).p(":") && !f.at(j-1).p(".") && !f.at(j-1).p("?"):
+		return j + 2, t.v, true
+	case t.p("[") && f.at(j+1).k == kStr && baseKeys[f.at(j+1).v] && f.at(j+2).p("]") && f.at(j+3).p(":"):
+		return j + 4, f.at(j + 1).v, true
+	case t.k == kID && baseKeys[t.v] && (f.at(j-1).p("{") || f.at(j-1).p(",")) && (f.at(j+1).p(",") || f.at(j+1).p("}")):
+		if e := f.encl[j]; e >= 0 && f.ts[e].p("{") && !f.at(int(e)-1).id("import") && !f.at(int(e)-1).id("export") {
+			return j, t.v, true // the shorthand: its value is the name itself
+		}
+	}
+	return 0, "", false
+}
+
+// shared reports whether the member set at i is shared by every
+// instance: X.prototype.name, or app.config.globalProperties.name.
+func shared(f *file, i int) bool {
+	return f.at(i-1).p(".") && (f.at(i-2).id("prototype") || f.at(i-2).id("globalProperties"))
+}
+
+// thisKey is the key of this.name outside a class where no constructor
+// function is known: one per file.
+func thisKey(f *file, name string) string {
+	return "this\x00" + f.key + "\x00-\x00" + name
+}
+
+// constructorOf returns the constructor function the this in u belongs
+// to, outside class syntax: function X(){...}, or a method assigned as
+// X.prototype.m = function(){...}. X is identified with the scope that
+// binds it, since minifiers give many constructors one name. Arrows have
+// no this of their own and are passed through.
+func constructorOf(u *unit) string {
+	f := u.f
+	for ; u != nil; u = u.parent {
+		if !u.fn || u.block {
+			continue
+		}
+		open := u.def.at
+		if !f.at(open).p("(") || f.at(f.closing(open)+1).p("=>") {
+			continue // an arrow
+		}
+		k := open - 1
+		if f.at(k).k == kID && f.at(k-1).id("function") {
+			if f.at(k - 2).p("=") {
+				k -= 2 // X.prototype.m = function m(){}
+			} else {
+				return ownedName(f, u.parent, k) // function X(){}
+			}
+		} else if f.at(k).id("function") && f.at(k-1).p("=") {
+			k-- // X.prototype.m = function(){}
+		} else if f.at(k).id("function") && f.at(k-1).p(":") && f.at(k-2).id("value") {
+			// {key: "m", value: function(){}} in the list a class compiler
+			// hands its helper with the constructor: helper(X, [...])
+			if x, ok := compiledClass(f, k); ok {
+				return ownedName(f, u.parent, x)
+			}
+			return ""
+		} else {
+			return ""
+		}
+		if f.at(k-1).k == kID && f.at(k-2).p(".") && f.at(k-3).id("prototype") && f.at(k-4).p(".") && f.at(k-5).k == kID {
+			return ownedName(f, u.parent, k-5)
+		}
+		if f.at(k-1).k == kID && f.at(k-2).p(".") && f.at(k-3).id("this") {
+			continue // this.m = function(){} in a constructor: its this is the instance
+		}
+		return ""
+	}
+	return ""
+}
+
+// compiledClass returns where the constructor is named for a method
+// written {key, value: function(){}} at k in a compiled class's list of
+// methods: helper(X, [{...}, ...]).
+func compiledClass(f *file, k int) (int, bool) {
+	obj := int(f.encl[k])
+	if obj < 0 || !f.ts[obj].p("{") {
+		return 0, false
+	}
+	list := int(f.encl[obj])
+	if list < 0 || !f.ts[list].p("[") || !f.at(list-1).p(",") || f.at(list-2).k != kID || !f.at(list-3).p("(") {
+		return 0, false
+	}
+	return list - 2, true
+}
+
+// ownedName is the name at i with the scope that binds it.
+func ownedName(f *file, u *unit, i int) string {
+	if u == nil {
+		return ""
+	}
+	o := u.owner(f.at(i).v)
+	if o == nil {
+		return ""
+	}
+	return itoa(o.lo) + ":" + f.at(i).v
+}
+
+// clientKey returns the key of the client that name = at i binds: a name,
+// a class field, or this.name.
+func (r *resolver) clientKey(f *file, u *unit, i int) string {
+	if f.at(i - 1).p(".") {
+		if f.at(i - 2).id("this") {
+			return r.receiver(u, []string{"this", f.at(i).v}, i)
+		}
+		if shared(f, i) {
+			return "shared\x00" + f.at(i).v
+		}
+		return ""
+	}
+	if classField(f, i) {
+		return r.receiver(u, []string{"this", f.at(i).v}, i)
+	}
+	return r.receiver(u, []string{f.at(i).v}, i)
+}
+
+// receiver identifies the client named by names at at, whatever a module
+// calls it: an import followed to its exporting module, a class field, or
+// a name in its binding unit. It returns "" if that cannot be determined.
+func (r *resolver) receiver(u *unit, names []string, at int) string {
+	if len(names) == 0 {
+		return ""
+	}
+	head := names[0]
+	if head == "this" {
+		if len(names) < 2 {
+			return ""
+		}
+		c := u.classAt(at)
+		if c == nil {
+			if ctor := constructorOf(u); ctor != "" {
+				return thisKey(u.f, ctor+"\x00"+strings.Join(names[1:], "."))
+			}
+			return thisKey(u.f, strings.Join(names[1:], "."))
+		}
+		return "this\x00" + u.f.key + "\x00" + itoa(c.lo) + "\x00" + strings.Join(names[1:], ".")
+	}
+	for depth := 0; u != nil && depth < maxDepth; depth++ {
+		if imp, ok := u.imports[head]; ok {
+			return r.importKey(imp, names[1:])
+		}
+		if u.bound[head] > 0 {
+			if u.bound[head] != 1 {
+				return ""
+			}
+			if r.dup[u.key] {
+				return "" // two builds' modules share an id: the client's owner is ambiguous
+			}
+			return r.nameKey(u, names)
+		}
+		u = u.parent
+	}
+	if u == nil {
+		// bound nowhere in its file: a global shared by every script on the
+		// page, such as a library loaded by a script tag
+		return "global\x00" + strings.Join(names, ".")
+	}
+	return ""
+}
+
+// nameKey returns the key of the client names, bound in u. The key uses
+// the binding scope, not just the file, because minifiers reuse the same
+// few names in every function. A name bound once to another lone name
+// takes that name's key: const api = client; export default api.
+func (r *resolver) nameKey(u *unit, names []string) string {
+	for range maxDepth {
+		sp, ok := u.names[names[0]]
+		if !ok || sp.hi != sp.lo+1 || u.f.ts[sp.lo].k != kID {
+			break
+		}
+		other := u.f.ts[sp.lo].v
+		o := u.f.unitAt(sp.lo).owner(other)
+		if o == nil || o.bound[other] != 1 || o.imports[other].mod != "" {
+			break
+		}
+		u, names = o, append([]string{other}, names[1:]...)
+	}
+	return "name\x00" + u.f.key + "\x00" + itoa(u.lo) + "\x00" + strings.Join(names, ".")
+}
+
+// importKey identifies an import and the member path after it, following
+// re-exports to the exporting module.
+func (r *resolver) importKey(imp imported, rest []string) string {
+	mod, name := imp.mod, imp.name
+	if imp.ns {
+		if len(rest) == 0 {
+			return "module\x00" + mod
+		}
+		name, rest = rest[0], rest[1:] //nolint:gosec // rest is not empty: checked above
+		if imp.interop && name == "a" {
+			name = "default"
+		}
+	}
+	for range maxDepth {
+		m, ok := r.units[mod]
+		if !ok {
+			break
+		}
+		e, ok := m.exports[name]
+		if !ok {
+			break
+		}
+		if e.mod == "" {
+			if e.isValue || m.bound[e.local] != 1 {
+				break
+			}
+			return r.nameKey(m, append([]string{e.local}, rest...))
+		}
+		mod, name = e.mod, e.name
+	}
+	return "import\x00" + mod + "\x00" + strings.Join(append([]string{name}, rest...), ".")
+}
+
+// clientAt returns the client a request at i is sent through: the
+// receiver of .get(...) and similar calls, or the callee an object
+// {url: ...} is passed to.
+func clientAt(f *file, i int) ([]string, int) {
+	prev := f.at(i - 1)
+	switch {
+	case prev.p("(") && f.at(i-2).k == kID && (f.at(i-3).p(".") || f.at(i-3).p("?.")):
+		return receiverBefore(f, i-4)
+	case prev.p("(") && f.at(i-2).k == kID && !notNames[f.at(i-2).v]:
+		return pathBefore(f, i-2) // the client called directly: api(path)
+	case prev.p(":") && f.at(i-2).id("url"):
+		e := int(f.encl[i])
+		if e <= 0 || !f.ts[e].p("{") || !f.at(e-1).p("(") {
+			return nil, 0
+		}
+		callee := e - 2
+		if f.at(callee).id("request") && f.at(callee-1).p(".") {
+			return pathBefore(f, callee-2)
+		}
+		if f.at(callee).p(")") {
+			return bundledCallee(f, callee)
+		}
+		if f.at(callee).k == kID && (f.at(callee-1).p(".") || f.at(callee-1).p("?.")) {
+			return receiverBefore(f, callee-2) // client.get({url})
+		}
+		return pathBefore(f, callee)
+	}
+	return nil, 0
+}
+
+// receiverBefore reads the client a method is called on, ending at k: a
+// name or a member path, or the default of a client a caller may replace,
+// (options.client ?? api).get(...), which is the client unless one is
+// given.
+func receiverBefore(f *file, k int) ([]string, int) {
+	if !f.at(k).p(")") {
+		return pathBefore(f, k)
+	}
+	open := int(f.pair[k])
+	if open < 0 || f.at(open-1).k == kID || f.at(open-1).p(")") || f.at(open-1).p("]") {
+		return nil, 0 // a call's result, not a grouping
+	}
+	names, start := pathBefore(f, k-1)
+	if names == nil || int(f.encl[start]) != open {
+		return nil, 0
+	}
+	if op := f.at(start - 1); op.p("??") || op.p("||") {
+		return names, start
+	}
+	return nil, 0
+}
+
+// bundledCallee reads the import a bundle calls, ending at the ) at k: (0,
+// r.A) as webpack 5 and others write it, or Object(r["a"]) as webpack 4
+// does.
+func bundledCallee(f *file, k int) ([]string, int) {
+	open := int(f.pair[k])
+	if open < 0 {
+		return nil, 0
+	}
+	switch {
+	case f.at(open+1).is(kNum, "0") && f.at(open+2).p(","):
+		if names, start := pathBefore(f, k-1); start == open+3 {
+			return names, start
+		}
+	case f.at(open - 1).id("Object"):
+		// r.a or r["a"], and nothing else
+		if names, start := pathBefore(f, k-1); start == open+1 {
+			return names, start
+		}
+		if f.at(open+1).k == kID && f.at(open+2).p("[") && f.at(open+3).k == kStr && f.at(open+4).p("]") && open+5 == k {
+			return []string{f.at(open + 1).v, f.at(open + 3).v}, open + 1
+		}
+	}
+	return nil, 0
+}
+
+// pathBefore reads a.b.c ending at k and returns its names and start, or
+// none if something other than a name starts it.
+func pathBefore(f *file, k int) ([]string, int) {
+	var names []string
+	for f.at(k).k == kID {
+		names = append([]string{f.at(k).v}, names...)
+		if !f.at(k-1).p(".") && !f.at(k-1).p("?.") {
+			if f.at(k-1).p(")") || f.at(k-1).p("]") {
+				return nil, 0 // a call's result, not a name
+			}
+			return names, k
+		}
+		k -= 2
+	}
+	return nil, 0
+}
+
+// baseAt returns the key and base of the client the request at i goes
+// through, or nil.
+func (r *resolver) baseAt(clients map[string][]string, f *file, u *unit, i int) (string, []string) {
+	if len(clients) == 0 {
+		return "", nil
+	}
+	names, start := clientAt(f, i)
+	if names == nil {
+		return "", nil
+	}
+	key := r.clientKeyOf(u, names, start)
+	return key, clients[key]
+}
+
+// ownBaseUnread reports whether a request names a base of its own whose
+// value cannot be read.
+func (r *resolver) ownBaseUnread(u *unit, f *file, i, end int) bool {
+	base, found := r.optionBase(u, f, i, end)
+	return found && base == nil
+}
+
+// madeAt reads the base of a client made and used in one expression:
+// x.create({baseURL: "/api"}).get(path). found says the options name a
+// base; base is nil where its value is unknown.
+func (r *resolver) madeAt(u *unit, f *file, i int) (base []string, found bool) {
+	if !f.at(i-1).p("(") || f.at(i-2).k != kID || !f.at(i-3).p(".") || !f.at(i-4).p(")") {
+		return nil, false
+	}
+	k := int(f.pair[i-4])
+	callee := f.at(k - 1)
+	made := callee.k == kID && f.at(k-2).id("new") // new C({...}).get(path)
+	derived := (callee.id("create") || callee.id("extend")) && f.at(k-2).p(".")
+	if !made && !derived {
+		return nil, false // what any other call returns is not known to be a client
+	}
+	if f.at(k+1).p("{") && f.closing(k+1) == i-5 {
+		if base, _, found = r.objectBase(u, f, k+1); found {
+			return base, found
+		}
+	} else if !f.at(k + 1).p(")") {
+		return nil, false // made from something other than options
+	}
+	if derived {
+		// x.create({timeout}).get(path): x's base, as a bound instance takes it
+		names, start := pathBefore(f, k-3)
+		if names == nil {
+			return nil, false
+		}
+		key := r.receiver(u, names, start)
+		if r.poisoned[key] {
+			return nil, true
+		}
+		if b := r.clients[key]; b != nil {
+			return b, true
+		}
+	}
+	return nil, false
+}
+
+// clientKeyOf is receiver, except that this.name of nothing the scripts
+// set on this is the property every instance shares, if one is set.
+func (r *resolver) clientKeyOf(u *unit, names []string, start int) string {
+	key := r.receiver(u, names, start)
+	if names[0] == "this" && len(names) == 2 && r.clients[key] == nil && !r.poisoned[key] && !r.thisSet[key] {
+		if k := "shared\x00" + names[1]; r.clients[k] != nil || r.poisoned[k] {
+			return k
+		}
+	}
+	return key
+}
+
+// joinBase joins a client's base and a path as such clients do: one slash
+// between them. A full URL path keeps its own origin.
+func joinBase(bases, paths []string) ([]string, bool) {
+	var out []string
+	routed := false // whether a value built with the base is a route
+	for _, p := range paths {
+		if strings.HasPrefix(p, "http:") || strings.HasPrefix(p, "https:") || strings.HasPrefix(p, "//") {
+			out = append(out, p)
+			continue
+		}
+		for _, b := range bases {
+			v := b
+			if p != "" {
+				v = strings.TrimRight(b, "/") + "/" + strings.TrimLeft(p, "/")
+			}
+			out = append(out, v)
+			routed = routed || shape(v) != ""
+		}
+	}
+	return capped(out), routed
+}
+
+// A request interceptor that rewrites every request's URL, as in
+// X.clone({url: base + X.url}) on the request it receives, a pattern one
+// framework's clients use, acts as a base for the requests a service
+// sends through the client it keeps on this. It is used only when the
+// scripts contain exactly one such rewriting: with two, which one applies
+// where is unknown.
+
+// rewrite is how the scripts rewrite every request URL: prefix + url +
+// suffix. A guarded rewrite applies only to URLs starting with none of
+// skip, as in url.startsWith("http") || url.startsWith("/") ? next(req) :
+// next(req.clone({url: base + req.url})); an unguarded one applies only
+// to URLs starting with a slash.
+type rewrite struct {
+	prefix, suffix string
+	guarded        bool
+	skip           string // prefixes the guard lets pass, joined by \x00
+}
+
+// rewriteOf returns the scripts' single URL rewriting, or nil if there is
+// none or more than one.
+func (r *resolver) rewriteOf(files []*file) *rewrite {
+	var found []rewrite
+	for _, f := range files {
+		for i := range max(len(f.ts)-4, 0) {
+			if f.at(i).k != kID || !f.at(i+1).p(".") || !f.at(i+2).id("clone") || !f.at(i+3).p("(") || !f.at(i+4).p("{") {
+				continue
+			}
+			req := f.at(i).v
+			open := i + 4
+			end := f.closing(open)
+			for j := open + 1; j < end; j++ {
+				if !f.at(j).id("url") || !f.at(j+1).p(":") || int(f.encl[j]) != open {
+					continue
+				}
+				stop := exprEnd2(f, j+2, end)
+				if rw, ok := r.rewriteAt(f, j+2, stop, req); ok {
+					if skip, ok := guard(f, i, req); ok {
+						rw.guarded, rw.skip = true, strings.Join(skip, "\x00")
+					}
+					found = append(found, rw)
+				} else if readsURL(f, j+2, stop, req) {
+					r.rewriteUnknown = true // req.url rewritten in a way not read
+				}
+			}
+		}
+	}
+	r.rewriting = r.rewriting || len(found) > 0
+	if len(found) == 0 {
+		return nil
+	}
+	for _, rw := range found[1:] {
+		if rw != found[0] {
+			return nil
+		}
+	}
+	return &found[0]
+}
+
+// readsURL reports whether the expression at s..e reads req.url, in a
+// template or as operands.
+func readsURL(f *file, s, e int, req string) bool {
+	for k := s; k < e; k++ {
+		t := f.at(k)
+		if t.id(req) && f.at(k+1).p(".") && f.at(k+2).id("url") {
+			return true
+		}
+		if t.k == kTpl && slices.ContainsFunc(t.parts(), func(p part) bool { return p.expr && isURLOf(p.s, req) }) {
+			return true
+		}
+	}
+	return false
+}
+
+// rewriteAt reads base + req.url + rest, as a template or a
+// concatenation, in which every other part is known.
+func (r *resolver) rewriteAt(f *file, s, e int, req string) (rewrite, bool) {
+	u := f.unitAt(s)
+	var parts []string // known text, with urlMark for req.url
+	urls := 0
+	if e == s+1 && f.at(s).k == kTpl {
+		for _, p := range f.at(s).parts() {
+			switch {
+			case p.expr && isURLOf(p.s, req):
+				parts, urls = append(parts, urlMark), urls+1
+			case p.expr:
+				v, _ := r.template(u, []part{p}, s, 0)
+				if len(v) != 1 || anyUnknown(v) {
+					return rewrite{}, false
+				}
+				parts = append(parts, v[0])
+			default:
+				parts = append(parts, p.s)
+			}
+		}
+	} else {
+		nodes, end := chain(f, s, e)
+		if nodes == nil || end != e {
+			return rewrite{}, false
+		}
+		for _, n := range nodes {
+			if n.k == 'r' && len(n.names) == 2 && n.names[0] == req && n.names[1] == "url" {
+				parts, urls = append(parts, urlMark), urls+1
+				continue
+			}
+			v, _ := r.value(u, n, s, 0)
+			if len(v) != 1 || anyUnknown(v) {
+				return rewrite{}, false
+			}
+			parts = append(parts, v[0])
+		}
+	}
+	return rewriteOfParts(parts, urls)
+}
+
+// urlMark stands for req.url among a rewrite's parts.
+const urlMark = "\x01"
+
+// isURLOf reports whether an expression's source is req.url.
+func isURLOf(src, req string) bool {
+	ts := lex(src, exprTokens)
+	return len(ts) == 3 && ts[0].id(req) && ts[1].p(".") && ts[2].id("url")
+}
+
+// rewriteOfParts returns the text before and after req.url, which must
+// occur once with something before it.
+func rewriteOfParts(parts []string, urls int) (rewrite, bool) {
+	if urls != 1 {
+		return rewrite{}, false
+	}
+	var before, after strings.Builder
+	seen := false
+	for _, p := range parts {
+		switch {
+		case p == urlMark && !seen:
+			seen = true
+		case seen:
+			after.WriteString(p)
+		default:
+			before.WriteString(p)
+		}
+	}
+	return rewrite{prefix: before.String(), suffix: after.String()}, before.Len() > 0
+}
+
+// rewritten returns a request's URLs at i after the scripts' rewriting.
+// It applies only to a service's this.client.get("/path") and returns nil
+// for any other request.
+func (r *resolver) rewritten(f *file, i int, vals []string) []string {
+	if r.rewrite == nil {
+		return nil
+	}
+	if !serviceRequest(f, i) {
+		return nil
+	}
+	var out []string
+	for _, v := range vals {
+		switch {
+		case r.rewrite.guarded:
+			if !slices.ContainsFunc(strings.Split(r.rewrite.skip, "\x00"), func(p string) bool { return strings.HasPrefix(v, p) }) {
+				out = append(out, r.rewrite.prefix+v+r.rewrite.suffix)
+			}
+		case strings.HasPrefix(v, "/") && !strings.HasPrefix(v, "//"):
+			out = append(out, r.rewrite.prefix+v+r.rewrite.suffix)
+		}
+	}
+	return out
+}
+
+// serviceRequest reports whether the request at i is a service's
+// this.client.get(path), the kind the scripts' URL rewriting applies to.
+func serviceRequest(f *file, i int) bool {
+	names, _ := clientAt(f, i)
+	return len(names) == 2 && names[0] == "this" && f.at(i-1).p("(") && methods[f.at(i-2).v] != ""
+}
+
+// passes reports whether the scripts' rewriting lets every value through
+// unchanged: its guard names a prefix each value starts with.
+func (r *resolver) passes(vals []string) bool {
+	if r.rewrite == nil || !r.rewrite.guarded || len(vals) == 0 {
+		return false
+	}
+	skip := strings.Split(r.rewrite.skip, "\x00")
+	for _, v := range vals {
+		if !slices.ContainsFunc(skip, func(p string) bool { return strings.HasPrefix(v, p) }) {
+			return false
+		}
+	}
+	return true
+}
+
+// guard reads the condition a rewrite of req at i is made under: a
+// ternary whose condition tests req.url with startsWith and whose other
+// branch passes the request on unchanged. It returns the tested
+// prefixes, which pass unrewritten.
+func guard(f *file, i int, req string) ([]string, bool) {
+	call := int(f.encl[i]) // the ( of next(req.clone(...))
+	if call < 1 || !f.at(call-2).p(":") {
+		return nil, false
+	}
+	level := f.encl[call-2]
+	var skip []string
+	q := -1
+	for j := call - 3; j >= 0; j-- {
+		t := f.ts[j]
+		if (t.p(")") || t.p("]") || t.p("}")) && f.pair[j] >= 0 && f.encl[j] == level {
+			j = int(f.pair[j]) // skip a group whole: its call is read at its name
+			continue
+		}
+		if f.encl[j] != level {
+			break
+		}
+		if t.p("?") && q < 0 {
+			q = j
+			continue
+		}
+		if q < 0 {
+			continue
+		}
+		if t.k == kP && (t.p(",") || t.p(";") || t.p("=>") || t.p("(") || t.p("{")) {
+			break
+		}
+		// req.url.startsWith("x")
+		if t.id("startsWith") && f.at(j-1).p(".") && f.at(j-2).id("url") && f.at(j-4).id(req) &&
+			f.at(j+1).p("(") && f.at(j+2).k == kStr && f.at(j+3).p(")") {
+			skip = append(skip, f.at(j+2).v)
+		}
+	}
+	return skip, q >= 0 && len(skip) > 0
+}
