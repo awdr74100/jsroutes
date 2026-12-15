@@ -1,0 +1,37 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+version: 2
+project_name: jsroutes
+
+builds:
+  - main: ./cmd/jsroutes
+    env: [CGO_ENABLED=0]
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags: ["-s -w -X main.version={{ .Tag }}"] # v0.1.0, as go install reports it
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files: [LICENSE, README.md, CHANGELOG.md]
+    builds_info:
+      mtime: "{{ .CommitDate }}"
+
+checksum:
+  name_template: checksums.txt
+
+# The release notes are the changelog's section for the tag, written by
+# git-cliff in release.yml and handed over with --release-notes.
+changelog:
+  disable: true
+
+# A draft until release.yml has attested the artifacts.
+release:
+  draft: true
+  github:
+    owner: awdr74100
+    name: jsroutes
