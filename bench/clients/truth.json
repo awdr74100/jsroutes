@@ -1,0 +1,18 @@
+{
+  "note": "Written from each library's documented behaviour before jsroutes ran on the build. Paths as requested; {x} is a value.",
+  "routes": {
+    "axios": ["GET /api/v1/users", "POST /api/v1/users/{x}/roles", "PUT /api/v1/health", "DELETE /api/v1/sessions/{x}"],
+    "redaxios": ["GET /api/v1/invoices", "POST /api/v1/invoices/{x}/pay"],
+    "ky": ["GET /api/v1/items", "PATCH /api/v1/items/{x}", "POST /api/v1/login", "HEAD /api/v1/ping"],
+    "ofetch": ["GET /api/v1/orders", "DELETE /api/v1/orders/{x}", "POST /api/v1/carts", "GET /api/v1/reports/monthly"],
+    "wretch": ["GET /api/v1/posts", "DELETE /api/v1/posts/{x}", "POST /api/v1/posts/{x}/comments"],
+    "openapi-fetch": ["GET https://api.example.com/v1/blogposts/{x}", "POST https://api.example.com/v1/blogposts", "DELETE https://api.example.com/v1/blogposts/{x}"],
+    "superagent": ["GET /api/v1/tags", "POST /api/v1/tags", "DELETE /api/v1/tags/{x}"],
+    "jquery": ["GET /api/v1/prefs", "PUT /api/v1/prefs", "POST /api/v1/auth/login", "POST /api/v1/auth/logout"],
+    "fetch": ["GET /api/v1/me", "PATCH /api/v1/me/name", "POST /api/v1/files", "DELETE /api/v1/drafts/{x}"],
+    "browser": ["GET /api/v1/events", "POST /api/v1/analytics"],
+    "wrapper": ["GET /api/v1/projects", "POST /api/v1/projects", "PUT /api/v1/projects/{x}/archive"],
+    "graphql-request": ["POST /api/v1/graphql"],
+    "lazy chunk": ["DELETE /api/v1/admin/audit/{x}"]
+  }
+}

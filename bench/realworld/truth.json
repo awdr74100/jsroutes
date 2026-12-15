@@ -1,0 +1,20 @@
+{
+  "note": "Written from each frontend's own source before any tool ran on its build. Paths are relative to the API root; {x} is a value. conduit is the RealWorld API every client below calls.",
+  "conduit": [
+    "POST users/login", "POST users", "GET user", "PUT user",
+    "GET profiles/{x}", "POST profiles/{x}/follow", "DELETE profiles/{x}/follow",
+    "GET articles", "GET articles/feed", "GET articles/{x}", "POST articles", "PUT articles/{x}", "DELETE articles/{x}",
+    "POST articles/{x}/comments", "GET articles/{x}/comments", "DELETE articles/{x}/comments/{x}",
+    "POST articles/{x}/favorite", "DELETE articles/{x}/favorite",
+    "GET tags"
+  ],
+  "apps": {
+    "gothinkster_react-redux-realworld-example-app": {"api": "conduit", "root": "https://conduit.productionready.io/api", "bundler": "webpack 3 (CRA 1)", "pattern": "wrapper function: requests.get(url) -> superagent.get(`${API_ROOT}${url}`)"},
+    "angelguzmaning_ts-redux-react-realworld-example-app": {"api": "conduit", "root": "settings.baseApiUrl", "bundler": "webpack 4 (CRA 4)", "pattern": "axios.defaults.baseURL = ...; axios.get('tags')"},
+    "reck1ess_next-realworld-example-app": {"api": "conduit", "root": "https://conduit.productionready.io/api", "bundler": "webpack 4 (Next 9)", "pattern": "imported constant in templates: `${SERVER_BASE_URL}/tags`"},
+    "gothinkster_angular-realworld-example-app": {"api": "conduit", "root": "environment.apiUrl via an HTTP interceptor", "bundler": "esbuild (Angular 21)", "pattern": "http.get('/tags'); an interceptor prepends the root"},
+    "gothinkster_vue-realworld-example-app": {"api": "conduit", "root": "import.meta.env.VITE_API_URL || https://api.realworld.show/api", "bundler": "Vite 8 (rolldown)", "pattern": "wrapper function with two parameters: ApiService.get('articles', slug) -> fetch(`${API_URL}/${path}`)"},
+    "mutoe_vue3-realworld-example-app": {"api": "conduit", "root": "`${CONFIG.API_HOST}/api` or the class default https://api.realworld.show/api", "bundler": "Vite 8 (rolldown)", "pattern": "generated client: this.request({path: `/articles/${slug}`, method: 'DELETE'}) -> `${this.baseUrl}${path}`"},
+    "sveltejs_realworld": {"api": "none in the client", "bundler": "Vite 7 (rollup), SvelteKit", "pattern": "every API call is in +page.server.js and runs on the server: the client's scripts hold none, and any route read in them is noise"}
+  }
+}

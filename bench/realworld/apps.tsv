@@ -1,0 +1,8 @@
+# name	repository	commit	node image	build output
+gothinkster_react-redux-realworld-example-app	https://github.com/gothinkster/react-redux-realworld-example-app	ee72eba4056392c95a27bc48d385d3f54ba38a18	node:10	build
+angelguzmaning_ts-redux-react-realworld-example-app	https://github.com/angelguzmaning/ts-redux-react-realworld-example-app	cb397562724ea7f53758d5511c220690b99fe2f5	node:16	build
+reck1ess_next-realworld-example-app	https://github.com/reck1ess/next-realworld-example-app	be9ef569bc395975d98c1973fac23ba9277797e7	node:14	.next
+gothinkster_angular-realworld-example-app	https://github.com/gothinkster/angular-realworld-example-app	a7a19c511b0b25aab1d929a4c0fe6ba55aaeff5c	node:22	dist/angular-conduit/browser
+gothinkster_vue-realworld-example-app	https://github.com/gothinkster/vue-realworld-example-app	d461064469586211b0d9c87457e47093e8e6116e	node:22	dist
+mutoe_vue3-realworld-example-app	https://github.com/mutoe/vue3-realworld-example-app	741c215ef0f674f90fcb03c5493a1b3a3a7f1b03	node:22	dist
+sveltejs_realworld	https://github.com/sveltejs/realworld	df796708040f5200ec572b28ab7f88ecee5794dd	node:22	.svelte-kit/output/client

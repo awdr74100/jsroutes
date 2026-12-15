@@ -1,0 +1,20 @@
+# name	port	image	front end	bundler	backend	page	OpenAPI document (a path the app serves, or the file in its repository at the image's tag)	document base (what the document's paths are relative to)	API prefix (what the front end may leave to a base it adds at run time)
+jellyfin	18101	jellyfin/jellyfin:12.4@sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771	React + legacy views	webpack	.NET	/web/	/api-docs/openapi.json	-	-
+gotify	18102	gotify/server:3.2.0@sha256:0d136716127ca81f2ffd451b9aaf98c3e9e335e50c0c16d5a49180b5a40468eb	React	Vite	Go	/	/swagger	-	-
+vikunja	18103	vikunja/vikunja:2.8.0@sha256:35d937baf3b5d5803bed6b9e11d007448b7b536df9e4346dc35551e1072636c3	Vue 3	Vite	Go	/	/api/v1/docs.json	/api/v1	/api/v1
+komga	18104	gotson/komga:1.30.3@sha256:3585021bc37f2a6dd4247c7501c918cf5d760f4e20aaded6cbdc02730369e115	Vue 2	webpack	Kotlin	/	/v3/api-docs	-	-
+kavita	18105	jvmilazz0/kavita:0.9.1@sha256:31181a32f0dda73cae68721867028a7253d57881b58bea5754cd9e578e75421a	Angular	esbuild	.NET	/	https://raw.githubusercontent.com/Kareadita/Kavita/v0.9.1.4/openapi.json	-	/api
+mealie	18106	ghcr.io/mealie-recipes/mealie:v3.33.0@sha256:43e341f29ce3929e90ba3492e6f72046793bb18833d81138b0b0149903882392	Nuxt	Vite	Python	/	/openapi.json	-	-
+memos	18107	neosmemo/memos:26.11.3@sha256:544d36b5f2a0747addb16e320bd601fddf626e29d71ddcbd371c3443c2636274	React	Vite	Go	/	https://raw.githubusercontent.com/usememos/memos/26.11.3/proto/gen/openapi.yaml	-	-
+sonarr	18108	lscr.io/linuxserver/sonarr:4.0.20.3014@sha256:b1741c12b620ed9345bafd5b0266c28ac8c44b46a3ee8548ab0f15c501d54156	React	webpack	.NET	/	https://raw.githubusercontent.com/Sonarr/Sonarr/v4.0.20.3014/src/Sonarr.Api.V3/openapi.json	-	/api/v3
+grafana	18109	grafana/grafana:13.4.0@sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2	React	webpack	Go	/	https://raw.githubusercontent.com/grafana/grafana/v13.4.0/public/api-merged.json	/api	/api
+directus	18110	directus/directus:12.7.0@sha256:f197911d949a37d882f781b0381955b851c86625435014cd67bdaf3eabcff2a7	Vue 3	Vite	Node	/admin/	/server/specs/oas	-	-
+paperless	18111	ghcr.io/paperless-ngx/paperless-ngx:3.6.1@sha256:8e9c6b70613bedf4c5c9cfaf651a75707261c8d6e83f43efbe7e21bd207e6056	Angular	esbuild	Python	/	/api/schema/?format=json	-	/api
+immich	18112	ghcr.io/immich-app/immich-server:v3.4.2@sha256:fc880c1bf665b4aab1e74c15e56ab871225989cd546536e6b77e771869af06bd	SvelteKit	Vite	Node	/	https://raw.githubusercontent.com/immich-app/immich/v3.4.2/open-api/immich-openapi-specs.json	/api	/api
+grocy	18113	lscr.io/linuxserver/grocy:4.7.1@sha256:93975fb6e86b4580ed0306160e604ef32e05779ad4462175bbc28d6da88bef81	server-rendered + jQuery	none	PHP	/	https://raw.githubusercontent.com/grocy/grocy/v4.7.1/grocy.openapi.json	/api	/api
+audiobookshelf	18114	ghcr.io/advplyr/audiobookshelf:2.39.0@sha256:2a75a62a6f03133ec03a9464f925269fb97c9ccc2d044a469641d79297cf10ed	Nuxt 2	webpack	Node	/	https://raw.githubusercontent.com/advplyr/audiobookshelf/v2.39.0/docs/openapi.json	-	-
+karakeep	18115	ghcr.io/karakeep-app/karakeep:0.36.0@sha256:b6edd18580d4db13093fcddc6cd1fafc9787524a265c4060352f34c91ca8c9d2	Next.js	Turbopack	Node	/	https://raw.githubusercontent.com/karakeep-app/karakeep/v0.36.0/packages/open-api/karakeep-openapi-spec.json	/api/v1	/api/v1
+unleash	18116	unleashorg/unleash-server:8.4.0@sha256:f618b247ef7d85ba7fc3ea93ae0dd34ef44bf6cb574c7e3e7e58c6c975781b5e	React	Vite	Node	/	/docs/openapi.json	-	-
+nocodb	18117	nocodb/nocodb:2026.11.0@sha256:f843d5aa8daa3bf6556a2e5ef210658af1b3c2103fba59010fb000cbdb770759	Nuxt	Vite	Node	/	https://raw.githubusercontent.com/nocodb/nocodb/2026.11.0/packages/nocodb/src/schema/swagger.json	-	-
+owncast	18118	owncast/owncast:0.3.0@sha256:0f35b568b1098d2badbde2dbf3c73a902009c95eb687c647edea04d6da079a78	Next.js (static export)	Turbopack	Go	/	https://raw.githubusercontent.com/owncast/owncast/v0.3.0/openapi.yaml	/api	/api
+answer	18119	apache/answer:2.0.3@sha256:0863470d8293294b899f8b39a373df6d6250c3f3e412ea0e483924b41e23428f	React	Vite	Go	/	https://raw.githubusercontent.com/apache/answer/v2.0.3/docs/swagger.json	-	/answer/api/v1
