@@ -14,6 +14,7 @@ type document struct {
 	base    *url.URL
 	srcs    []string // script URLs, as written
 	inlines []string // inline script code
+	maps    []string // import maps, as written
 	forms   []form   // forms, as written
 }
 
@@ -28,7 +29,8 @@ const maxForms = 256
 func readHTML(ctx context.Context, body string, at *url.URL) document {
 	d := document{base: at}
 	z := html.NewTokenizer(strings.NewReader(body))
-	code := false // inside a script element whose text is code
+	code := false    // inside a script element whose text is code
+	mapText := false // inside an import map
 	for n := 0; ; n++ {
 		if n%1024 == 0 && ctx.Err() != nil {
 			return d
@@ -37,21 +39,28 @@ func readHTML(ctx context.Context, body string, at *url.URL) document {
 		case html.ErrorToken:
 			return d // EOF or unparseable input
 		case html.TextToken:
-			if s := string(z.Text()); code && strings.TrimSpace(s) != "" {
+			switch s := string(z.Text()); {
+			case strings.TrimSpace(s) == "":
+			case code:
 				d.inlines = append(d.inlines, s)
+			case mapText && len(d.maps) < maxMaps:
+				d.maps = append(d.maps, s)
 			}
 		case html.EndTagToken:
-			code = false
+			code, mapText = false, false
 		case html.StartTagToken, html.SelfClosingTagToken:
-			code = d.tag(z, at)
+			code, mapText = d.tag(z, at)
 		case html.CommentToken, html.DoctypeToken:
 		}
 	}
 }
 
+// maxMaps bounds the import maps read from a page.
+const maxMaps = 16
+
 // tag records the script or base an element's start tag references. It
-// reports whether the element's text is script code.
-func (d *document) tag(z *html.Tokenizer, at *url.URL) bool {
+// reports whether the element's text is script code, or an import map.
+func (d *document) tag(z *html.Tokenizer, at *url.URL) (code, importMap bool) {
 	name, hasAttr := z.TagName()
 	attrs := map[string]string{}
 	for hasAttr {
@@ -63,14 +72,17 @@ func (d *document) tag(z *html.Tokenizer, at *url.URL) bool {
 	}
 	switch string(name) {
 	case "script":
+		if typ := strings.ToLower(strings.TrimSpace(attrs["type"])); typ == "importmap" || typ == "importmap-shim" {
+			return false, attrs["src"] == "" // an import map is written in the page
+		}
 		if !isCode(attrs["type"]) {
-			return false
+			return false, false
 		}
 		if src := strings.TrimSpace(attrs["src"]); src != "" {
 			d.srcs = append(d.srcs, src)
-			return false
+			return false, false
 		}
-		return true
+		return true, false
 	case "link":
 		if href := strings.TrimSpace(attrs["href"]); href != "" && loadsScript(attrs) {
 			d.srcs = append(d.srcs, href)
@@ -86,13 +98,14 @@ func (d *document) tag(z *html.Tokenizer, at *url.URL) bool {
 			}
 		}
 	}
-	return false
+	return false, false
 }
 
 // isCode reports whether a script type is one a browser executes.
 func isCode(typ string) bool {
 	typ = strings.ToLower(strings.TrimSpace(typ))
-	return typ == "" || typ == "module" || strings.Contains(typ, "javascript") || strings.Contains(typ, "ecmascript")
+	// module-shim is a module the import map polyfill runs
+	return typ == "" || typ == "module" || typ == "module-shim" || strings.Contains(typ, "javascript") || strings.Contains(typ, "ecmascript")
 }
 
 // loadsScript reports whether a link element loads a script: a

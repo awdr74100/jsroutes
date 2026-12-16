@@ -140,3 +140,16 @@ func dedup(s []string) []string {
 	}
 	return out
 }
+
+// TestReadLoads_Imports lists what a module imports, bare names included,
+// and nothing that only looks like an import.
+func TestReadLoads_Imports(t *testing.T) {
+	src := `import "application";import { a } from "api";import * as b from "./b.js";export { c } from "lib/c";` +
+		`const d = import("chunks/d");import("./e.js", { with: { type: "json" } });` +
+		`x.from("not");o.import("not2");const p = { from: "not3" };y.import("not4");import()`
+	got := ReadLoads(src).Imports
+	want := []string{"application", "api", "./b.js", "lib/c", "chunks/d", "./e.js"}
+	if !slices.Equal(got, want) {
+		t.Errorf("Imports = %q, want %q", got, want)
+	}
+}

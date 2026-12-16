@@ -553,3 +553,24 @@ func TestRun_BaseCredentials(t *testing.T) {
 		}
 	}
 }
+
+// TestRun_ImportMap follows a bare import through the page's import map
+// and joins the client's base across the modules it links.
+func TestRun_ImportMap(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			_, _ = io.WriteString(w, `<script type="importmap">{"imports":{"application":"/assets/application-1.js","api":"/assets/api-2.js"}}</script><script type="module">import "application"</script>`)
+		case "/assets/application-1.js":
+			_, _ = io.WriteString(w, `import { client } from "api"; client.delete("/importmap/users/" + id)`)
+		case "/assets/api-2.js":
+			_, _ = io.WriteString(w, `export const client = axios.create({ baseURL: "/api/v2" })`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	if _, out, errOut := cli(t, "", "-u", srv.URL+"/"); !strings.Contains(out, "DELETE "+srv.URL+"/api/v2/importmap/users/{x}") {
+		t.Errorf("out %q, err %q", out, errOut)
+	}
+}

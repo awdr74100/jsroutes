@@ -27,6 +27,11 @@ type Loads struct {
 	Files []string
 	// IDs are the chunk ids the script requests from the runtime: r.e(214).
 	IDs []string
+	// Imports are the module specifiers the script imports, as written:
+	// import "x", import ... from "x", export ... from "x" and import("x").
+	// A bare one ("api", "lodash/fp") loads what the page's import map
+	// says it does.
+	Imports []string
 
 	namers [][]piece
 	public map[string]string
@@ -36,8 +41,12 @@ type Loads struct {
 func ReadLoads(source string) Loads {
 	f := newFile("", lex(source, MaxTokens))
 	l := Loads{public: publicPaths(f)}
-	files, ids := map[string]bool{}, map[string]bool{}
+	files, ids, imports := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for i, t := range f.ts {
+		if spec, ok := importSpec(f, i); ok && !imports[spec] && len(l.Imports) < maxChunks {
+			imports[spec] = true
+			l.Imports = append(l.Imports, spec)
+		}
 		switch {
 		case t.k == kStr && !f.at(i-1).p("+") && !f.at(i+1).p("+") && !f.at(i+1).p(":"):
 			// an object key names no file to fetch: a bundle's map of the
@@ -61,6 +70,25 @@ func ReadLoads(source string) Loads {
 		}
 	}
 	return l
+}
+
+// importSpec reports the specifier the import at i names: the string after
+// from in import and export, after import itself, or as import()'s first
+// argument. A property named from or import is no import.
+func importSpec(f *file, i int) (string, bool) {
+	t := f.ts[i]
+	if t.k != kStr || t.v == "" {
+		return "", false
+	}
+	prev := f.at(i - 1)
+	switch {
+	case prev.id("from") && !f.at(i-2).p(".") && !f.at(i-2).p("?."):
+	case prev.id("import") && !f.at(i-2).p("."):
+	case prev.p("(") && f.at(i-2).id("import") && !f.at(i-3).p(".") && (f.at(i+1).p(")") || f.at(i+1).p(",")):
+	default:
+		return "", false
+	}
+	return t.v, true
 }
 
 // Listed returns the files of the chunks the runtime's id maps list,
