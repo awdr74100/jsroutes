@@ -145,6 +145,18 @@ func TestResolve_Linear(t *testing.T) {
 			seq(3000, func(i int) string {
 				return fmt.Sprintf(`const i%d=new R("https://h%d.test");i%d.x.y=1;i%d.get("/users/list");`, i, i, i, i)
 			}), 0},
+		// a class with an injected client, made many times - by functions
+		// only a framework calls, or with a global client: what the client
+		// is, read once for the class, not once for each read of its field
+		{"an injected client's class made by many handed-in functions", "class S{constructor(h){this.h=h}" +
+			seq(4000, func(i int) string { return fmt.Sprintf(`m%d(){return this.h.get("/m%d")}`, i, i) }) + "}" +
+			seq(4000, func(i int) string { return fmt.Sprintf(`function install%d(app,http){return new S(http)}`, i) }), 0},
+		{"an injected client's class made many times with a global client", "class S{constructor(h){this.h=h}" +
+			seq(8000, func(i int) string { return fmt.Sprintf(`m%d(){return this.h.get("/m%d")}`, i, i) }) + "}" +
+			seq(8000, func(i int) string { return fmt.Sprintf(`const s%d=new S(http);`, i) }), 0},
+		// a call nested in a call's argument, again and again: each level
+		// reads its argument's operators, stepping over the brackets inside
+		{"calls nested in their arguments", `function f(a){return "/p"+a}fetch(` + rep("f(", 40000) + `"/x"` + rep(")", 40000) + ")", 0},
 		// 40000 took 0.65 s here and over 1.5 s on a busy CI runner; at
 		// 20000 a linear read has room to spare, and one that grows with the
 		// square of the chain still takes minutes
@@ -222,6 +234,14 @@ func TestResolve_SelfCallsEnd(t *testing.T) {
 		{"an instance made of its own field", `class C{constructor(e){this.b=e}get(u){return fetch(this.b+u)}}const a=new C(a.b);a.get("/users/list")`, nil},
 		{"a constructor that makes another of itself", `class C{constructor(e){this.b=e;this.c=new C(this.b)}get(u){return fetch(this.b+u)}}const a=new C("/api");a.get("/users/list")`, []string{"GET /api/users/list"}},
 		{"a helper that does not call itself", `function lf(a,b){return a+"/"+b}function lh(e){return lf("/api",e)}fetch(lh("users"))`, []string{"GET /api/users"}},
+		// a call among a function's own arguments is another call, read
+		// before the function is
+		{"a function called in its own arguments", `function join(a,b){return a+"/"+b}fetch(join(join("/api","v1"),"users"))`, []string{"GET /api/v1/users"}},
+		{"an arrow called in its own argument", `const u=p=>"/api/v2"+p;fetch(u(u("/items")))`, []string{"GET /api/v2/api/v2/items"}},
+		{"a function with a default called in its own arguments", `function path(seg,rest=""){return "/api/"+seg+rest}fetch(path("orders",path("lines")))`, []string{"GET /api/orders/api/lines"}},
+		{"functions called in each other's arguments", "function url(p){return `/api/${p}`}function item(id){return url(`items/${id}`)}fetch(url(item(3)+\"/x\"))", []string{"GET /api/api/items/{x}/x"}},
+		{"a function called in its own argument, its value read", `function enc(s){return s}fetch("/api/search/"+enc(enc("q")))`, []string{"GET /api/search/q"}},
+		{"a default that calls its own function", `function f(a=f()){return "/api"+a}fetch(f())`, nil},
 	} {
 		got, _ := run(t, "a.js: "+c.src)
 		if !slices.Equal(got, c.want) {
@@ -243,6 +263,10 @@ func TestResolve_UnknownJoinedInFront(t *testing.T) {
 		{"read from the page", join + "const a=document.querySelector(`meta`)?.content;const p=(e,t=a)=>r(t,e);fetch(p(`api/admin/feedback`))", nil},
 		{"known", join + "const a=`base`;const p=(e,t=a)=>r(t,e);fetch(p(`api/admin/feedback`))", []string{"GET /base/api/admin/feedback"}},
 		{"a parameter in front", join + "const p=(n,e)=>r(n,e);function load(t){return fetch(p(t,`items/list`))}load(x)", nil},
+		// a value written in front of a path - a locale, a tenant - is part
+		// of the path, and is not a base joined in front
+		{"an unknown first segment written as a path", "const l=navigator.language;fetch(`/${l}/api/users`);fetch(\"/\"+l+\"/api/items\");fetch(`/${tenant}/settings`);fetch(`/${getTenant()}/api/projects`)", []string{"GET /{x}/api/items", "GET /{x}/api/projects", "GET /{x}/api/users", "GET /{x}/settings"}},
+		{"an unknown first segment after the page's origin", "const l=navigator.language;fetch(`${location.origin}/${l}/api/menu`)", []string{"GET /{x}/api/menu"}},
 	} {
 		got, _ := run(t, "a.js: "+c.src)
 		if !slices.Equal(got, c.want) {

@@ -875,11 +875,11 @@ func (r *resolver) spreadOther(at *unit, f *file, sp span, pos int, vals []strin
 // what each object literal would, together.
 func (r *resolver) spreadChoice(at *unit, f *file, in span, pos int, vals []string, known bool) ([]string, bool) {
 	ts := f.ts
-	q := topLevel(ts, in.lo, in.hi, "?")
+	q := topLevel(f, in.lo, in.hi, "?")
 	if q < 0 {
 		return nil, false
 	}
-	c := topLevel(ts, q+1, in.hi, ":")
+	c := topLevel(f, q+1, in.hi, ":")
 	if c < 0 {
 		return nil, false
 	}
@@ -913,8 +913,8 @@ func (r *resolver) methodChoice(u *unit, f *file, s, e, at int) []string {
 	}
 	defer r.leave()
 	ts := f.ts
-	if q := topLevel(ts, s, e, "?"); q >= 0 {
-		c := topLevel(ts, q+1, e, ":")
+	if q := topLevel(f, s, e, "?"); q >= 0 {
+		c := topLevel(f, q+1, e, ":")
 		if c < 0 {
 			return nil
 		}

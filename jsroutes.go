@@ -375,6 +375,10 @@ func (r *resolver) change(o outward, depth int) {
 			}
 		}
 		m.mutable[e.local] = true
+		if m.importers == nil {
+			m.importers = map[string]bool{}
+		}
+		m.importers[e.local] = true
 		return
 	}
 }
@@ -1126,13 +1130,41 @@ func (sc *scan) result() Result {
 			}
 		}
 	}
+	items := collections(res.Routes)
 	for s := range sc.consumed {
-		if standalone[s] <= 0 && !marked(s) {
+		if standalone[s] <= 0 && !marked(s) && !items[s] {
 			res.Fragments = append(res.Fragments, s)
 		}
 	}
 	sort.Strings(res.Fragments)
 	return res
+}
+
+// collections returns the paths that routes address an item of - each
+// path a route continues with a part the call fills, /books of
+// /books/{x}. An API serves the collection at that path too, so a path
+// written whole that went only into such routes is still a path of its
+// own, not a fragment: /books, unlike the /api in front of /api/users.
+func collections(routes []Route) map[string]bool {
+	out := map[string]bool{}
+	for _, rt := range routes {
+		p := rt.Path
+		if m := hostPart.FindStringSubmatch(p); m != nil {
+			p = m[2]
+		}
+		for k := 0; ; {
+			i := strings.Index(p[k:], "/{x}")
+			if i < 0 {
+				break
+			}
+			i += k
+			if end := i + len("/{x}"); i > 0 && (end == len(p) || p[end] == '/') {
+				out[p[:i]] = true
+			}
+			k = i + 1
+		}
+	}
+	return out
 }
 
 // marked reports whether s holds a control byte: the marks evaluation
@@ -1334,9 +1366,6 @@ func shape(value string) string {
 	if len(value) > maxRoute {
 		return "" // no address is this long: a blob or a bundle's text
 	}
-	if unknownFirst(value) {
-		return "" // a base the code does not show, joined in front: ["", base, path].join("/")
-	}
 	v, ok := plainValue(value)
 	if !ok {
 		return ""
@@ -1387,19 +1416,6 @@ func shape(value string) string {
 		p += "/"
 	}
 	return host + p
-}
-
-// unknownFirst reports whether the path of value starts with a segment that
-// is wholly an unknown value - not a parameter, which is a part of the path
-// a call fills, but a value the code read from where it cannot be seen.
-// Written in front of the path, it is the path's base.
-func unknownFirst(value string) bool {
-	value, _, _ = strings.Cut(value, "?")
-	if m := hostPart.FindStringSubmatch(value); m != nil {
-		value = m[2]
-	}
-	rest, ok := strings.CutPrefix(value, "/"+unknown)
-	return ok && (rest == "" || rest[0] == '/')
 }
 
 // plainValue drops the query and fragment, which are not part of the path

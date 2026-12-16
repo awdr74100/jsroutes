@@ -202,22 +202,23 @@ type unit struct {
 	params []string
 	parent *unit
 
-	bound    map[string]int      // number of times each name is bound here
-	names    map[string]span     // names bound once, and the expression they are bound to
-	picks    map[string]picked   // names destructured from a member path: {k: e} = a.b gives e a.b.k
-	objects  map[string]object   // names bound once to an object literal of strings
-	literals map[string]span     // names bound once to an object literal, where it is written
-	imports  map[string]imported // names bound by an import
-	exports  map[string]exported // exports, by exported name
-	mutable  map[string]bool     // names whose object may be changed
-	outward  []outward           // effects on other units' exports
-	fn       bool                // a function scope, read for one call at a time
-	block    bool                // a block or for loop with let, const or class of its own
-	tally    tally               // values given to its names
-	idx      int                 // index among the file's scopes
-	def      definition          // a function's definition
-	owners   map[string]*unit    // cached lookups: name to binding scope, nil if unbound
-	toks     []int32             // tokens it owns, in order
+	bound     map[string]int      // number of times each name is bound here
+	names     map[string]span     // names bound once, and the expression they are bound to
+	picks     map[string]picked   // names destructured from a member path: {k: e} = a.b gives e a.b.k
+	objects   map[string]object   // names bound once to an object literal of strings
+	literals  map[string]span     // names bound once to an object literal, where it is written
+	imports   map[string]imported // names bound by an import
+	exports   map[string]exported // exports, by exported name
+	mutable   map[string]bool     // names whose object may be changed
+	importers map[string]bool     // exports a module importing them writes or hands on
+	outward   []outward           // effects on other units' exports
+	fn        bool                // a function scope, read for one call at a time
+	block     bool                // a block or for loop with let, const or class of its own
+	tally     tally               // values given to its names
+	idx       int                 // index among the file's scopes
+	def       definition          // a function's definition
+	owners    map[string]*unit    // cached lookups: name to binding scope, nil if unbound
+	toks      []int32             // tokens it owns, in order
 }
 
 type span struct{ lo, hi int }

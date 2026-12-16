@@ -106,6 +106,9 @@ type resolver struct {
 	instances      map[span]*instance                   // instances made by new C(...), by where they are made
 	scanning       bool                                 // the functions are read and filled: the scan reads the rest
 	news           map[*file]map[int][]int              // where each file makes instances of its classes: see newCalls
+	agreed         map[fieldKey]agreed                  // the client each injected field holds: see agreedClient
+	handed         map[classKey]map[string]bool         // fields each class hands on: see handsOn
+	uses           map[*file]map[binding][]int32        // where each name is used, by file: see usesOf
 	changedNames   map[*file]map[boundName]bool         // names whose object something changes from outside: see changed
 	replaced       map[*file]map[methodKey]bool         // methods a file replaces: C.prototype.m = ..., this.m = ... in C
 	es5            map[*file]map[string]map[string]span // the fields of each constructor function, by file
@@ -575,8 +578,8 @@ func (r *resolver) expression(u *unit, f *file, s, e, at, depth int) []string {
 		return nil
 	}
 	defer r.leave()
-	if q := topLevel(ts, s, e, "?"); q >= 0 {
-		c := topLevel(ts, q+1, e, ":")
+	if q := topLevel(f, s, e, "?"); q >= 0 {
+		c := topLevel(f, q+1, e, ":")
 		if c < 0 || q-s > maxCondLen {
 			return nil
 		}
@@ -593,7 +596,7 @@ func (r *resolver) expression(u *unit, f *file, s, e, at, depth int) []string {
 		return capped(append(a, b...))
 	}
 	for _, op := range []string{"||", "??"} {
-		if o := topLevel(ts, s, e, op); o >= 0 {
+		if o := topLevel(f, s, e, op); o >= 0 {
 			// a variable the build left unset, or a parameter no call
 			// gave, is undefined, so the right side is the value; a known
 			// left side is the value; anything else is unknown
@@ -631,8 +634,12 @@ func capped(v []string) []string {
 	return v
 }
 
-// topLevel returns the first op at the bracket depth of ts[s], or -1.
-func topLevel(ts []tok, s, e int, op string) int {
+// topLevel returns the first op at the bracket depth of f.ts[s], or -1.
+// A bracket closed within e is stepped over through the file's table, so
+// a span read again at each level of nested calls costs its own operators,
+// not every token inside its brackets.
+func topLevel(f *file, s, e int, op string) int {
+	ts := f.ts
 	depth := 0
 	for j := s; j < e; j++ {
 		t := ts[j]
@@ -641,6 +648,10 @@ func topLevel(ts []tok, s, e int, op string) int {
 		}
 		switch t.v {
 		case "(", "[", "{":
+			if p := int(f.pair[j]); depth == 0 && p > j && p < e {
+				j = p
+				continue
+			}
 			depth++
 		case ")", "]", "}":
 			depth--
@@ -739,7 +750,9 @@ func (r *resolver) value(u *unit, n node, at, depth int) ([]string, int) {
 		v := r.expression(u, n.f, n.lo, n.hi, at, depth+1)
 		return v, used(v)
 	case 'j':
-		return r.evaluate(u, r.joinedNodes(n), at, depth+1, true)
+		nodes := r.joinedNodes(n)
+		v, k := r.evaluate(u, nodes, at, depth+1, true)
+		return baseJoined(nodes, n.s, v), k
 	case 'c':
 		v := r.returned(u, n, depth+1)
 		if v == nil {
@@ -748,6 +761,43 @@ func (r *resolver) value(u *unit, n node, at, depth int) ([]string, int) {
 		return v, max(used(v), 1) // the function counts as a name used
 	}
 	return nil, 0
+}
+
+// baseJoined takes off what is in front of an unknown value that the
+// first element of a join that is not empty gives - ["", base, path].join("/"),
+// a helper's way to put a base in front of a path: what it joins in front
+// is the base, and a value whose base is unknown starts with it, as
+// base + "/" + path does. A slash written in front of an unknown -
+// `/${locale}/api` - is a path, and stays one.
+func baseJoined(nodes []node, sep string, vals []string) []string {
+	empty := 0
+	for k := 0; k < len(nodes); k += 2 {
+		if s, ok := elementLiteral(nodes[k]); !ok || s != "" {
+			break
+		}
+		empty++
+	}
+	if empty == 0 || sep == "" {
+		return vals
+	}
+	lead := strings.Repeat(sep, empty)
+	out := vals[:0:0]
+	for _, v := range vals {
+		if rest, ok := strings.CutPrefix(v, lead); ok && strings.HasPrefix(rest, unknown) {
+			v = rest
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+// elementLiteral is the string an element of a join is written as, where
+// it is one.
+func elementLiteral(n node) (string, bool) {
+	if n.k == 'g' && len(n.group) == 1 {
+		n = n.group[0]
+	}
+	return literalOf(n)
 }
 
 // joined reports whether the array literal at open is joined at once by a
@@ -876,11 +926,6 @@ func (r *resolver) returned(u *unit, n node, depth int) []string {
 			// itself, directly or through others: what it returns is unknown
 			return nil
 		}
-		if r.reading == nil {
-			r.reading = map[*unit]bool{}
-		}
-		r.reading[s] = true
-		defer delete(r.reading, s)
 		lo, hi := s.def.lo, s.def.hi
 		if !s.def.expr {
 			// { return x }: nothing after a return runs
@@ -889,7 +934,17 @@ func (r *resolver) returned(u *unit, n node, depth int) []string {
 			}
 			lo, hi = lo+1, exprEnd2(f, lo+1, hi)
 		}
-		if vals := r.callArgs(u, n, s, depth); vals != nil {
+		// the arguments are read where the call is, before the function
+		// is: a call to it among them - join(join(a, b), c) - is another
+		// call, not the function calling itself
+		vals, given := r.callArgs(u, n, s, depth)
+		if r.reading == nil {
+			r.reading = map[*unit]bool{}
+		}
+		r.reading[s] = true
+		defer delete(r.reading, s)
+		if vals != nil {
+			r.callDefaults(s, vals, given, depth)
 			// read with the arguments this call gives it
 			saved := r.env
 			r.env = &scope{u: s, vals: vals, up: saved}
@@ -902,20 +957,21 @@ func (r *resolver) returned(u *unit, n node, depth int) []string {
 
 // callArgs returns what the call n gives the parameters of the function s
 // it calls, worked out where the call is: each parameter written as a
-// name, and how many values a rest parameter gets. Nil when the call's
-// arguments cannot be read apart, a spread among them.
-func (r *resolver) callArgs(u *unit, n node, s *unit, depth int) map[string][]string {
+// name, and how many values a rest parameter gets, with how many
+// arguments the call gives. Nil when the call's arguments cannot be read
+// apart, a spread among them.
+func (r *resolver) callArgs(u *unit, n node, s *unit, depth int) (map[string][]string, int) {
 	f := n.f
 	open := n.lo + 2*len(n.names) - 1
 	if f == nil || !f.at(open).p("(") {
-		return nil
+		return nil, 0
 	}
 	shut := f.closing(open)
 	var args []span
 	for k := open + 1; k < shut; {
 		stop := exprEnd2(f, k, shut)
 		if f.at(k).p("...") {
-			return nil
+			return nil, 0
 		}
 		args = append(args, span{k, stop})
 		k = stop + 1
@@ -924,19 +980,10 @@ func (r *resolver) callArgs(u *unit, n node, s *unit, depth int) map[string][]st
 	// what such a function returns may be an object made of it, ref()
 	vals := map[string][]string{}
 	for i, p := range s.def.params {
-		switch d, ok := s.def.defaults[p]; {
-		case p == "":
-		case i < len(args):
+		if p != "" && i < len(args) {
 			// as deep as the call: an argument that is itself a call is a
 			// step further down the same chain
 			if v := r.expression(u, f, args[i].lo, args[i].hi, args[i].lo, depth+1); v != nil {
-				vals[p] = v
-			}
-		case ok && depth < maxDepth:
-			// not given: its default, read where the function is, as deep as
-			// the call that reads it - a default calling a function whose
-			// default calls another is bounded like any chain of calls
-			if v := r.expression(s, s.f, d.lo, d.hi, d.lo, depth+1); v != nil {
 				vals[p] = v
 			}
 		}
@@ -951,7 +998,25 @@ func (r *resolver) callArgs(u *unit, n node, s *unit, depth int) map[string][]st
 			}
 		}
 	}
-	return vals
+	return vals, len(args)
+}
+
+// callDefaults adds to vals the defaults of the parameters of s a call
+// with given arguments leaves out, read where the function is, as deep as
+// the call that reads them: a default calling a function whose default
+// calls another is bounded like any chain of calls. They are read with s
+// marked as being read, so a default that calls s is unknown.
+func (r *resolver) callDefaults(s *unit, vals map[string][]string, given, depth int) {
+	if depth >= maxDepth {
+		return
+	}
+	for i, p := range s.def.params {
+		if d, ok := s.def.defaults[p]; ok && p != "" && i >= given {
+			if v := r.expression(s, s.f, d.lo, d.hi, d.lo, depth+1); v != nil {
+				vals[p] = v
+			}
+		}
+	}
 }
 
 // definer follows an imported name to the module that defines it, and

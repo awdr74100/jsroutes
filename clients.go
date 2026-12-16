@@ -76,7 +76,7 @@ func (r *resolver) clientSetAt(f *file, i int) (key string, base []string, w *ba
 	// just an address: wretch("/api")
 	rhsEnd := exprEnd2(f, j+1, len(f.ts))
 	k := int(f.pair[max(rhsEnd-1, 0)])
-	if !f.at(rhsEnd-1).p(")") || k <= j+1 || topLevel(f.ts, j+1, rhsEnd, "?") >= 0 || arrowAt(f, j+1) {
+	if !f.at(rhsEnd-1).p(")") || k <= j+1 || topLevel(f, j+1, rhsEnd, "?") >= 0 || arrowAt(f, j+1) {
 		return "", nil, nil, "" // a function is not a client, and neither is a choice of two
 	}
 	if callee := f.at(k - 1); callee.k == kID && (methods[callee.v] != "" || callee.v == "fetch" || callee.v == "$fetch") {
@@ -88,7 +88,7 @@ func (r *resolver) clientSetAt(f *file, i int) (key string, base []string, w *ba
 		}
 	}
 	whole := f.at(k+1).p("{") && f.closing(k+1) == rhsEnd-2
-	named, own := boundOptions(f, u, k, rhsEnd)
+	named, own := r.boundOptions(f, u, k, rhsEnd)
 	if whole || named >= 0 || k+2 == rhsEnd {
 		var found bool
 		switch {
@@ -124,14 +124,15 @@ func (r *resolver) clientSetAt(f *file, i int) (key string, base []string, w *ba
 
 // boundOptions returns where the object literal starts that the call whose
 // parenthesis is at k is given by name alone - make(o), with o bound once
-// to {...} - and the unit that binds it; -1 for any other argument.
-func boundOptions(f *file, u *unit, k, rhsEnd int) (int, *unit) {
+// to {...} that keep their base (baseKept) - and the unit that binds it;
+// -1 for any other argument.
+func (r *resolver) boundOptions(f *file, u *unit, k, rhsEnd int) (int, *unit) {
 	arg := f.at(k + 1)
 	if k+3 != rhsEnd || arg.k != kID {
 		return -1, nil
 	}
 	o := u.owner(arg.v)
-	if o == nil || o.f != f || o.bound[arg.v] != 1 {
+	if o == nil || o.f != f || o.bound[arg.v] != 1 || !r.baseKept(o, arg.v, k+1) {
 		return -1, nil
 	}
 	sp, ok := o.names[arg.v]
@@ -331,7 +332,7 @@ func (r *resolver) unreadThis(f *file, at int, names []string) bool {
 	for depth := 0; c != nil && depth <= maxSupers; depth++ {
 		if sp, ok := c.fields[names[1]]; ok {
 			if depth == 0 && sp.hi == sp.lo+1 && cf.at(sp.lo).k == kID {
-				return r.givenBased(cf, c, sp.lo)
+				return r.givenBased(cf, c, names[1], sp.lo)
 			}
 			if !cf.at(sp.hi - 1).p(")") {
 				return false
@@ -354,25 +355,50 @@ func (r *resolver) unreadThis(f *file, at int, names []string) bool {
 // givenBased reports, for a field given the constructor's parameter at i
 // - an injected client - whether the request, read with no instance, could
 // go through clients of different bases, or one the reader cannot follow.
-func (r *resolver) givenBased(cf *file, c *class, i int) bool {
-	_, ok := r.agreedClient(cf, c, i)
+func (r *resolver) givenBased(cf *file, c *class, field string, i int) bool {
+	_, ok := r.agreedClient(cf, c, field, i)
 	return !ok
 }
 
-// agreedClient is the base of the client a field given the constructor's
-// parameter at i holds, read with no instance: whatever instance a method
-// is called on, its field holds what some new C(...) of the class in the
-// scripts passed, so where they all pass clients of one base - or the
-// scripts make none, as a framework makes services, with no base - that is
-// the base. ok is false where they differ or one cannot be read.
-func (r *resolver) agreedClient(cf *file, c *class, i int) (base []string, ok bool) {
+// agreed is what agreedClient found for a field of a class.
+type agreed struct {
+	base []string
+	ok   bool
+}
+
+// agreedClient is the base of the client the field given the
+// constructor's parameter at i holds, read with no instance: whatever
+// instance a method is called on, its field holds what some new C(...) of
+// the class in the scripts passed, so where they all pass clients of one
+// base - or the scripts make none, as a framework makes services, with no
+// base - that is the base. ok is false where they differ or one cannot be
+// read, and where the class hands the client on to code that could change
+// its base. It is read once for each field of a class.
+func (r *resolver) agreedClient(cf *file, c *class, field string, i int) ([]string, bool) {
+	key := fieldKey{classKey{cf, c.lo}, field}
+	if a, ok := r.agreed[key]; ok {
+		return a.base, a.ok
+	}
+	base, ok := r.agreeOn(cf, c, field, i)
+	if r.agreed == nil {
+		r.agreed = map[fieldKey]agreed{}
+	}
+	r.agreed[key] = agreed{base, ok}
+	return base, ok
+}
+
+func (r *resolver) agreeOn(cf *file, c *class, field string, i int) (base []string, ok bool) {
 	ctor := ctorUnit(cf, i, c)
 	if ctor == nil {
 		return nil, true
 	}
-	k := slices.Index(ctor.def.params, cf.at(i).v)
-	if k < 0 || cf.unitAt(i).owner(cf.at(i).v) != ctor {
+	param := cf.at(i).v
+	k := slices.Index(ctor.def.params, param)
+	if k < 0 || cf.unitAt(i).owner(param) != ctor {
 		return nil, true
+	}
+	if r.handsOn(cf, c, field) || r.paramHandedOn(ctor, param) {
+		return nil, false
 	}
 	first := true
 	for _, at := range r.newCalls(cf)[c.lo] {
@@ -393,13 +419,113 @@ func (r *resolver) agreedClient(cf *file, c *class, i int) (base []string, ok bo
 	return base, true
 }
 
+// fieldKey names a field of a class.
+type fieldKey struct {
+	cls  classKey
+	name string
+}
+
+// reachesBase reports whether a member path of a client reaches what its
+// base is read from: the client, its defaults, or its request
+// interceptors. Handed to code the reader does not follow, any of these
+// could be given another base; its headers or a string read from it could
+// not.
+func reachesBase(path []string) bool {
+	switch len(path) {
+	case 0:
+		return true
+	case 1:
+		return path[0] == "defaults" || path[0] == "interceptors"
+	case 2:
+		return path[0] == "interceptors" && path[1] == "request"
+	}
+	return false
+}
+
+// handsOn reports whether the class's code hands this.field, or a part of
+// it that holds its base, to code the reader does not follow - passed to a
+// call, bound to a name, returned, put in an array or an object:
+// configure(this.http.defaults) could change the base. A method called on
+// it, a header written, a string read from it hand nothing on. Every field
+// of a class is read in one pass over its body.
+func (r *resolver) handsOn(f *file, c *class, field string) bool {
+	key := classKey{f, c.lo}
+	m, ok := r.handed[key]
+	if !ok {
+		m = map[string]bool{}
+		for j := c.lo; j < c.hi; j++ {
+			if !f.ts[j].id("this") || !f.at(j+1).p(".") || f.at(j+2).k != kID {
+				continue
+			}
+			path, known, end := memberPathAt(f, j)
+			if len(path) > 0 && (!known || reachesBase(path[1:])) && handedOnAt(f, j, end) {
+				m[path[0]] = true
+			}
+		}
+		if r.handed == nil {
+			r.handed = map[classKey]map[string]bool{}
+		}
+		r.handed[key] = m
+	}
+	return m[field]
+}
+
+// paramHandedOn reports whether the constructor hands its parameter, the
+// client a field is given, or a part of it that holds its base, to code
+// the reader does not follow - configure(h.defaults) - other than to the
+// field itself.
+func (r *resolver) paramHandedOn(ctor *unit, param string) bool {
+	f := ctor.f
+	for _, j32 := range r.usesOf(ctor, param) {
+		j := int(j32)
+		if j < ctor.def.lo || definedHere(f, j, false) {
+			continue // the parameter itself
+		}
+		if f.at(j-1).p("=") && f.at(j-2).k == kID && f.at(j-3).p(".") && f.at(j-4).id("this") {
+			continue // this.X = param: the field
+		}
+		path, known, end := memberPathAt(f, j)
+		if (!known || reachesBase(path)) && handedOnAt(f, j, end) {
+			return true
+		}
+	}
+	return false
+}
+
+// handedOnAt reports whether the value read from i to end is handed on:
+// an argument, the value of a binding or a member, returned, an element,
+// spread, or a branch of a choice. A method called on it, a value written
+// to it, or one only compared or converted hands nothing on.
+func handedOnAt(f *file, i, end int) bool {
+	prev, next := f.at(i-1), f.at(end)
+	if next.p("(") || next.k == kP && (assigns[next.v] || next.v == "++" || next.v == "--") || readOnly(prev, next) {
+		return false
+	}
+	if prev.k == kID {
+		return prev.v == "return" || prev.v == "yield"
+	}
+	switch prev.v {
+	case "(":
+		// if (x), while (x): a test, not a call
+		before := f.at(i - 2)
+		return before.k != kID || !notNames[before.v] || before.v == "new" || before.v == "super"
+	case ",", "=", "...", ":", "[", "=>", "?", "||", "&&", "??":
+		return true
+	}
+	return false
+}
+
 // handedIn reports whether the argument at a is a parameter of a named
 // function that no call the reader can follow passes arguments to - no
 // name(...), x.name(...) or name.call(...): only the framework calls it,
 // through apply or as a value it was handed - such as a plugin's
 // install(app, {http}). Like a class the scripts never make, as a
 // framework makes services, it is handed a client with no base the
-// scripts show. A callback has no name, and is no such function.
+// scripts show. A callback has no name, and is no such function; nor is
+// one the scripts hand on in any other way than as an argument beside
+// values that hold no client of theirs - aliased (make = setup), mapped
+// over ([api].map(setup)), or handed to the framework with a client
+// (app.use(plugin, api)): the client could be the one the scripts show.
 func (r *resolver) handedIn(f *file, a span) bool {
 	if a.hi != a.lo+1 || f.at(a.lo).k != kID {
 		return false
@@ -409,27 +535,326 @@ func (r *resolver) handedIn(f *file, a span) bool {
 	if o == nil || !o.fn || !slices.Contains(o.def.bound(), name) {
 		return false
 	}
-	fn, ok := definedName(f, o.def.at)
-	return ok && r.callsOf(fn) == 0
+	fn, at, ok := definedName(f, o.def.at)
+	if !ok || r.callsOf(fn) != 0 {
+		return false
+	}
+	sites, ok := r.valueSites(f, o, at)
+	if !ok {
+		return false
+	}
+	key := paramKey(o, name)
+	for _, s := range sites {
+		if !r.handedAlone(f, s, key) {
+			return false
+		}
+	}
+	return true
+}
+
+// paramKey is the key a parameter name is taken from when the function
+// is called with an object - function({http}) or ({http: h}) - or "" for
+// a parameter that is given a whole argument.
+func paramKey(fn *unit, name string) string {
+	if slices.Contains(fn.def.params, name) {
+		return ""
+	}
+	for _, p := range fn.def.patterns {
+		for k, v := range p {
+			if v == name {
+				return k
+			}
+		}
+	}
+	return ""
+}
+
+// valueSites returns where the function whose name is at at, the
+// parameters of fn, is handed on as a value: each use of its name, for a
+// function declared; each use of the name an object literal holding it is
+// bound to, or that literal itself where it is written as an argument, for
+// a member. ok is false where it is handed on any other way.
+func (r *resolver) valueSites(f *file, fn *unit, at int) ([]span, bool) {
+	var lo, hi int
+	switch {
+	case f.at(at-1).id("function") && f.at(at+1).p("(") && declaration(f, at-1):
+		// function name(...) {...}: its uses
+		return r.otherUses(f, at)
+	case f.at(at - 1).id("function"):
+		lo, hi = at-1, f.closing(f.closing(fn.def.at)+1)+1 // a function expression: the value
+		if lo > 0 && f.at(lo-1).id("async") {
+			lo--
+		}
+	default:
+		// a member - name(...) {...} or name: function(...) {...} - of an
+		// object literal
+		open := int(f.encl[at])
+		if open <= 0 || !f.ts[open].p("{") || !objectOpen(f, open) {
+			return nil, false
+		}
+		lo, hi = open, f.closing(open)+1
+	}
+	if f.at(lo-1).p("=") && f.at(lo-2).k == kID && !f.at(lo-3).p(".") && !f.at(lo-3).p("?.") {
+		return r.otherUses(f, lo-2) // bound to a name: its uses
+	}
+	return []span{{lo, hi}}, true
+}
+
+// declaration reports whether the function keyword at i starts a
+// declaration, not an expression.
+func declaration(f *file, i int) bool {
+	prev := f.at(i - 1)
+	return i == 0 || prev.p(";") || prev.p("}") || prev.p("{") || prev.id("export") || prev.id("async") && declaration(f, i-1)
+}
+
+// otherUses returns the uses of the name defined at i, each a value, other
+// than that definition; ok is false for a name bound more than once or
+// exported, whose uses may be elsewhere.
+func (r *resolver) otherUses(f *file, i int) ([]span, bool) {
+	name := f.at(i).v
+	o := f.unitAt(i).owner(name)
+	if o == nil || o.bound[name] != 1 {
+		return nil, false
+	}
+	if exports(o, name) {
+		return nil, false
+	}
+	var out []span
+	for _, j := range r.usesOf(o, name) {
+		if int(j) != i {
+			out = append(out, span{int(j), int(j) + 1})
+		}
+	}
+	return out, true
+}
+
+// handedAlone reports whether the value at s is an argument of a call
+// whose other arguments hand the function no client of the scripts' own:
+// a value the scripts bind, or make, that is a client with a base or one
+// the reader cannot read. A member of something - the framework's own
+// object, app.config.http - is what a framework holds, and as with a class
+// the scripts never make, no client the scripts show. For a parameter
+// taken from an object by key, only that key's values count.
+func (r *resolver) handedAlone(f *file, s span, key string) bool {
+	open := int(f.encl[s.lo])
+	before, after := f.at(s.lo-1), f.at(s.hi)
+	if open <= 0 || !f.ts[open].p("(") || !before.p("(") && !before.p(",") || !after.p(")") && !after.p(",") {
+		return false
+	}
+	// a call: a name, or a member of names - not [api].map(fn) or f()(fn),
+	// whose receiver could hold a client
+	k := open - 1
+	if t := f.at(k); t.k != kID || notNames[t.v] {
+		return false
+	}
+	for f.at(k-1).p(".") || f.at(k-1).p("?.") {
+		if f.at(k-2).k != kID {
+			return false
+		}
+		k -= 2
+	}
+	shut := f.closing(open)
+	for j := open + 1; j < shut; {
+		stop := exprEnd2(f, j, shut)
+		if j != s.lo && !r.noClient(f, span{j, stop}, key) {
+			return false
+		}
+		j = stop + 1
+	}
+	return true
+}
+
+// noClient reports whether an argument hands a function no client of the
+// scripts' own, as handedAlone counts them; for a key, an object literal's
+// values under it.
+func (r *resolver) noClient(f *file, a span, key string) bool {
+	if key != "" && f.at(a.lo).p("{") && f.closing(a.lo) == a.hi-1 {
+		for _, v := range objectValues(f, a.lo, key) {
+			if !r.noClient(f, v, "") {
+				return false
+			}
+		}
+		return true
+	}
+	if a.hi > a.lo+1 && memberRead(f, a) {
+		return true // a member of something
+	}
+	base, known := r.clientOf(f, a, nil, nil, 0)
+	if known {
+		return base == nil
+	}
+	// not a client the reader reads: a literal, or a value that is no
+	// client, is none - any name or call is unknown, so could be one
+	switch t := f.at(a.lo); {
+	case a.hi == a.lo+1 && (t.k == kStr || t.k == kNum || t.k == kTpl):
+		return true
+	case t.p("{") && f.closing(a.lo) == a.hi-1:
+		return key == "" // options of the framework's own, the client not among them by key
+	}
+	return false
+}
+
+// memberRead reports whether the span is a member path a.b.c, read and not
+// called.
+func memberRead(f *file, a span) bool {
+	if f.at(a.lo).k != kID && !f.at(a.lo).id("this") {
+		return false
+	}
+	j := a.lo + 1
+	for j+1 < a.hi && (f.at(j).p(".") || f.at(j).p("?.")) && f.at(j+1).k == kID {
+		j += 2
+	}
+	return j == a.hi
+}
+
+// objectValues returns the values the object literal at open gives key,
+// written key: value or as the shorthand key.
+func objectValues(f *file, open int, key string) []span {
+	var out []span
+	end := f.closing(open)
+	for m := open + 1; m < end; {
+		stop := exprEnd2(f, m, end)
+		switch t := f.at(m); {
+		case (t.k == kID || t.k == kStr) && t.v == key && f.at(m+1).p(":"):
+			out = append(out, span{m + 2, stop})
+		case t.k == kID && t.v == key && stop == m+1:
+			out = append(out, span{m, m + 1})
+		case t.p("..."):
+			out = append(out, span{m + 1, stop}) // a spread may give it
+		}
+		m = stop + 1
+	}
+	return out
+}
+
+// usesOf returns where a name bound in u is written in u's file, its
+// definition included: every mention not read as a member. The file is
+// read once, for every name.
+func (r *resolver) usesOf(u *unit, name string) []int32 {
+	f := u.f
+	m, ok := r.uses[f]
+	if !ok {
+		m = map[binding][]int32{}
+		for j, t := range f.ts {
+			if t.k != kID || notNames[t.v] || f.at(j-1).p(".") || f.at(j-1).p("?.") || f.at(j-1).id("as") || f.at(j+1).id("as") || inExportList(f, j) || paramBinding(f, j) {
+				continue
+			}
+			if o := f.unitAt(j).owner(t.v); o != nil {
+				k := binding{o, t.v}
+				m[k] = append(m[k], int32(j))
+			}
+		}
+		if r.uses == nil {
+			r.uses = map[*file]map[binding][]int32{}
+		}
+		r.uses[f] = m
+	}
+	return m[binding{u, name}]
+}
+
+// baseKept reports whether the options bound in u keep the base they
+// are written with up to the call at i. Used anywhere else - handed on
+// whole (Object.assign(o, ...), tweak(o), p = o), a method called on
+// them, or a base or an unknown member written - or exported to a module
+// that writes or hands them on, they may hold another by then. Reading a
+// member, or writing one that is no base (o.fetch = f), changes no base.
+func (r *resolver) baseKept(u *unit, name string, i int) bool {
+	if u.importers[name] {
+		return false
+	}
+	f := u.f
+	for _, j32 := range r.usesOf(u, name) {
+		j := int(j32)
+		if j == i || definedHere(f, j, true) || exportGetter(f, j) {
+			continue
+		}
+		path, known, end := memberPathAt(f, j)
+		switch {
+		case len(path) == 0:
+			if !readOnly(f.at(j-1), f.at(end)) {
+				return false
+			}
+		case !known || f.at(end).p("("):
+			return false
+		case memberWritten(f, j) && baseKeys[path[0]]:
+			return false
+		}
+	}
+	return true
+}
+
+// exportGetter reports whether the name at i is what a getter of a
+// bundle's namespace object returns - {key: () => name} - which exports
+// it, as an export list does: what a module reading it through the
+// namespace does is read as for any export.
+func exportGetter(f *file, i int) bool {
+	return f.at(i-1).p("=>") && f.at(i-2).p(")") && f.at(i-3).p("(") && f.at(i-4).p(":") && (f.at(i+1).p(",") || f.at(i+1).p("}"))
+}
+
+// exports reports whether u exports the name it binds.
+func exports(u *unit, name string) bool {
+	for _, e := range u.exports {
+		if e.local == name {
+			return true
+		}
+	}
+	return false
+}
+
+// paramBinding reports whether the name at i is bound by a function's
+// parameters - (a, {k: b}) => ..., a => ... - which name a value of the
+// function's own, not a use of a name outside it.
+func paramBinding(f *file, i int) bool {
+	if f.at(i + 1).p("=>") {
+		return true
+	}
+	prev, next := f.at(i-1), f.at(i+1)
+	if !bindsBefore[prev.v] || prev.k != kP || !bindsAfter[next.v] || next.k != kP {
+		return false
+	}
+	ix := f.functions()
+	for e, n := int(f.encl[i]), 0; e > 0 && n < maxNest; e, n = int(f.encl[e]), n+1 {
+		if f.ts[e].p("(") {
+			_, ok := ix.at[e]
+			return ok
+		}
+		if !f.ts[e].p("{") && !f.ts[e].p("[") {
+			return false
+		}
+	}
+	return false
+}
+
+// bindsBefore and bindsAfter are the punctuation around a name a
+// parameter list binds.
+var (
+	bindsBefore = map[string]bool{":": true, ",": true, "(": true, "{": true, "[": true, "...": true}
+	bindsAfter  = map[string]bool{",": true, ")": true, "}": true, "]": true, "=": true}
+)
+
+// binding is a name bound in a scope.
+type binding struct {
+	u    *unit
+	name string
 }
 
 // definedName is the name a function whose parameters start at at is
 // defined under: a method (name(...) {), a function declaration or
 // expression (function name(...)), or a member given a function
 // (name: function(...)).
-func definedName(f *file, at int) (string, bool) {
+func definedName(f *file, at int) (string, int, bool) {
 	if !f.at(at).p("(") {
-		return "", false
+		return "", 0, false
 	}
 	switch j := at - 1; {
 	case f.at(j).id("function") && f.at(j-1).p(":") && f.at(j-2).k == kID:
-		return f.at(j - 2).v, true
+		return f.at(j - 2).v, j - 2, true
 	case f.at(j).k == kID && f.at(j-1).id("function"):
-		return f.at(j).v, true
+		return f.at(j).v, j, true
 	case f.at(j).k == kID && !f.at(j).id("function") && f.at(f.closing(at)+1).p("{") && !f.at(j-1).p("."):
-		return f.at(j).v, true
+		return f.at(j).v, j, true
 	}
-	return "", false
+	return "", 0, false
 }
 
 // callsOf is how many calls across the scripts pass arguments the reader
@@ -446,7 +871,7 @@ func (r *resolver) callsOf(name string) int {
 				}
 				switch next := f.at(j + 1); {
 				case next.p("("):
-					if n, ok := definedName(f, j+1); ok && n == t.v {
+					if n, _, ok := definedName(f, j+1); ok && n == t.v {
 						continue // name(...) {, function name(...)
 					}
 				case next.p(".") && f.at(j+2).id("call") && f.at(j+3).p("("):
@@ -471,7 +896,7 @@ func (r *resolver) injectedBase(f *file, at int, names []string) ([]string, bool
 	if !ok || sp.hi != sp.lo+1 || f.at(sp.lo).k != kID {
 		return nil, false
 	}
-	return r.agreedClient(f, c, sp.lo)
+	return r.agreedClient(f, c, names[1], sp.lo)
 }
 
 // newCalls returns, by class, where f makes an instance of each class it

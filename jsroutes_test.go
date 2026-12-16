@@ -389,6 +389,9 @@ func TestResolve_Fragments(t *testing.T) {
 		{[]string{`a.js: const h=axios.create({baseURL:"/api/v3"});h.interceptors.use(f)`}, nil},
 		{[]string{"a.js: const c=`.${p}-tooltip`;el.className=c+\" x\""}, nil},
 		{[]string{"a.js: const B=\"/api/v2\";const h=axios.create({baseURL:B});const d=id=>h.delete(`/users/${id}`);d(7)"}, []string{"/api/v2", "/users/{x}"}},
+		// a path whose items a route addresses - /books of /books/{x} - is a
+		// collection an API serves too, not a fragment; a base is
+		{[]string{"a.js: const L=\"/api/v1/books\",F=\"/api/v1/fonts\";fetch(`${L}/${id}`);fetch(`${L}/list`);fetch(`${F}/families`)"}, []string{"/api/v1/fonts", "{x}/families", "{x}/list", "{x}/{x}"}},
 		// the pieces of an argument that filled a function's routes, and of
 		// a value sent with unknown parts, are no routes of their own
 		{[]string{"a.js: const w=(u,p)=>{p=p||{};return fetch(u,p)};const h=e=>{w('/comments/'+e.id+'/delete',{method:'post'})};document.addEventListener('click',h);w('/comments/'+c+'/reply')"}, []string{"/comments/", "/delete", "/reply"}},
