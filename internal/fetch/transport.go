@@ -46,19 +46,21 @@ type stateKey struct{}
 // proxy it went through, the connections it used, and - for a page - where
 // its first connection went, which decides where the rest may go.
 type reqState struct {
-	mu       sync.Mutex
-	page     bool   // the request is for a page, not a script
-	proxy    string // host:port of the proxy chosen for the current hop, if any
-	host     string // the current hop's host
-	conns    int    // connections used: one per request written, retries and redirects included
-	allowed  int    // connections the request may use
-	cancel   context.CancelFunc
-	decided  bool // a page's first connection was made
-	private  bool // ... and reached a private address
-	last     netip.Addr
-	proxied  bool // the last connection was to a proxy
-	overflow bool // the allowance ran out
-	refused  bool // a public page's hop reached a private address
+	mu        sync.Mutex
+	page      bool   // the request is for a page, not a script
+	proxy     string // host:port of the proxy chosen for the current hop, if any
+	host      string // the current hop's host
+	conns     int    // connections used: one per request written, retries and redirects included
+	allowed   int    // connections the request may use
+	cancel    context.CancelFunc
+	decided   bool // a page's first connection was made
+	private   bool // ... and reached a private address
+	last      netip.Addr
+	proxied   bool       // the last connection was to a proxy
+	overflow  bool       // the allowance ran out
+	refused   bool       // a public page's hop reached a private address
+	unguarded bool       // a connection whose socket could not be found
+	guard     *guardConn // the socket carrying the request now
 }
 
 func stateOf(ctx context.Context) *reqState {
@@ -81,7 +83,25 @@ func withState(ctx context.Context, allowed int, page bool) (context.Context, *r
 		s.conns++
 		if s.conns > s.allowed {
 			s.overflow = true
+		}
+		// the connection is told whose request it carries before anything
+		// is written on it, so a request past the allowance writes nothing
+		// even where the cancel below loses its race with the write - a
+		// retry the transport makes on another connection, unseen by us
+		g := guardOf(info.Conn)
+		if g == nil {
+			// a connection the guard cannot see under is not used: a
+			// request on it could go past the allowance unseen
+			s.unguarded = true
 			s.cancel()
+			return
+		}
+		g.carry(s)
+		s.guard = g
+		if s.overflow {
+			if cancelOnOverflow {
+				s.cancel()
+			}
 			return
 		}
 		s.proxied = s.proxy != ""
@@ -110,6 +130,105 @@ func withState(ctx context.Context, allowed int, page bool) (context.Context, *r
 	return httptrace.WithClientTrace(context.WithValue(ctx, stateKey{}, s), trace), s
 }
 
+// cancelOnOverflow is false only in tests, to stand for a cancel that loses
+// its race with the transport's write.
+var cancelOnOverflow = true
+
+// spentState reports whether s has used more connections than it may.
+func (s *reqState) spentState() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.overflow
+}
+
+// guardConn is a dialled socket that refuses to write for a request past
+// its allowance. What a request is handed may wrap it - a TLS connection,
+// TLS inside a proxy's TLS - and is unwrapped down to it.
+type guardConn struct {
+	net.Conn
+	mu sync.Mutex
+	s  *reqState // the request it carries now
+}
+
+func guard(c net.Conn) net.Conn { return &guardConn{Conn: c} }
+
+// guardOf finds the socket under c, or nil.
+func guardOf(c net.Conn) *guardConn {
+	for range 8 { // TLS in TLS is two layers; more is no transport's
+		switch v := c.(type) {
+		case *guardConn:
+			return v
+		case interface{ NetConn() net.Conn }:
+			c = v.NetConn()
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+func (g *guardConn) carry(s *reqState) {
+	g.mu.Lock()
+	g.s = s
+	g.mu.Unlock()
+}
+
+// release forgets s once its response is read, so an idle connection does
+// not keep a finished request alive.
+func (g *guardConn) release(s *reqState) {
+	g.mu.Lock()
+	if g.s == s {
+		g.s = nil
+	}
+	g.mu.Unlock()
+}
+
+func (g *guardConn) Write(p []byte) (int, error) {
+	g.mu.Lock()
+	s := g.s
+	g.mu.Unlock()
+	if s != nil && s.spentState() {
+		return 0, errLimit
+	}
+	return g.Conn.Write(p)
+}
+
+// errUnguarded marks a request on a connection whose socket the budget's
+// guard could not find.
+var errUnguarded = errors.New("a connection the request budget cannot guard")
+
+// stopped returns why the trace stopped the request, if it did, and
+// whether the connections it used are counted as they are; s.mu is held.
+func (s *reqState) stopped() (error, bool) {
+	switch {
+	case s.unguarded:
+		return errUnguarded, false
+	case s.refused:
+		return errPrivate, false
+	case s.overflow:
+		return errLimit, true
+	}
+	return nil, false
+}
+
+// used reports whether s has used every connection it may: a new one would
+// be past the allowance, so it is not even dialled.
+func (s *reqState) used() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.conns >= s.allowed
+}
+
+// done ends the request's hold on its connection.
+func (s *reqState) done() {
+	s.mu.Lock()
+	g := s.guard
+	s.mu.Unlock()
+	if g != nil {
+		g.release(s)
+	}
+}
+
 // dialer returns a dial function for a mode. A guarded dial refuses
 // private addresses. A page's dial may reach any address until its first
 // connection is made, and after that only public ones unless that
@@ -120,8 +239,13 @@ func (f *Fetcher) dialer(mode dialMode) func(ctx context.Context, network, addr 
 	d := &net.Dialer{Timeout: f.opts.Timeout}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		s := stateOf(ctx)
+		if s != nil && s.used() {
+			// a retry past the allowance: no connection, no handshake, no
+			// name sent in a TLS hello
+			return nil, errLimit
+		}
 		if mode == open || s != nil && s.isProxy(addr) {
-			return d.DialContext(ctx, network, addr)
+			return dialGuarded(ctx, d, network, addr)
 		}
 		g := *d
 		g.Control = func(_, address string, _ syscall.RawConn) error {
@@ -137,8 +261,16 @@ func (f *Fetcher) dialer(mode dialMode) func(ctx context.Context, network, addr 
 			}
 			return nil
 		}
-		return g.DialContext(ctx, network, addr)
+		return dialGuarded(ctx, &g, network, addr)
 	}
+}
+
+func dialGuarded(ctx context.Context, d *net.Dialer, network, addr string) (net.Conn, error) {
+	c, err := d.DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	return guard(c), nil
 }
 
 func (s *reqState) isProxy(addr string) bool {
@@ -229,6 +361,14 @@ func (t *paced) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	res.Body = &cancelOnClose{res.Body, cancel}
 	return res, nil
+}
+
+// CloseIdleConnections passes the call on: without it, [http.Client]'s own
+// finds no way to the transport, and a Fetcher's Close released nothing.
+func (t *paced) CloseIdleConnections() {
+	if c, ok := t.next.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
 }
 
 // cancelOnClose ends a request's timeout once its body is read.

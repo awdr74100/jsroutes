@@ -659,6 +659,7 @@ func (f *Fetcher) get(ctx context.Context, p *page, u *url.URL, limit int64, all
 	}
 	ctx, st := withState(ctx, allowed, isPage)
 	defer st.cancel()
+	defer st.done()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return got{}, err
@@ -678,20 +679,18 @@ func (f *Fetcher) get(ctx context.Context, p *page, u *url.URL, limit int64, all
 	}
 	res, err := client.Do(req)
 	st.mu.Lock()
-	asked, overflow, proxied, refused := min(st.conns, allowed), st.overflow, st.proxied, st.refused
+	asked, proxied := min(st.conns, allowed), st.proxied
 	priv := st.last.IsValid() && privateConn(st.last) // where the final connection went
+	stopped, counted := st.stopped()
 	st.mu.Unlock()
-	if refused {
+	if stopped != nil {
 		if res != nil {
 			_ = res.Body.Close()
 		}
-		return got{asked: max(asked, 1)}, fmt.Errorf("%s: %w", shown(u), errPrivate)
-	}
-	if overflow {
-		if res != nil {
-			_ = res.Body.Close()
+		if !counted {
+			asked = max(asked, 1)
 		}
-		return got{asked: asked}, fmt.Errorf("%s: %w", shown(u), errLimit)
+		return got{asked: asked}, fmt.Errorf("%s: %w", shown(u), stopped)
 	}
 	if err != nil {
 		return got{asked: max(asked, 1)}, fmt.Errorf("%s: %w", shown(u), unwrapURLError(err))

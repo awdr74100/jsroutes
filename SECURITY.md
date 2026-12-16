@@ -17,7 +17,9 @@ fetches is untrusted input.
 - **Scripts are never executed.** They are read as text.
 - **Work is bounded.** Each page has a request budget (`-max-requests`:
   every request written counts, redirects and the HTTP client's own retries
-  included) and a byte budget of 256 MiB; each script is cut at 16 MiB;
+  included; past it, no new connection is opened, and a connection
+  already open writes no byte of the request) and a byte budget of
+  256 MiB; each script is cut at 16 MiB;
   inline scripts past 64 are joined into one; the number of script names
   and chunk ids followed per page is capped; parsing is linear-time and
   stops when the run is interrupted. Pages are fetched `-c` at a time, but
