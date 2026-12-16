@@ -2,8 +2,10 @@ package fetch
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -293,7 +295,7 @@ func TestPageState(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = c.Close() })
-		return c
+		return guard(c) // as the dialers hand out every connection
 	}
 	public := netip.MustParseAddr("127.0.0.1") // stands in for a public address
 	privateConn = func(a netip.Addr) bool { return a != public && private(a) }
@@ -576,5 +578,433 @@ func TestRedact(t *testing.T) {
 		if got := Redact(in); got != want {
 			t.Errorf("Redact(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+type servedKey struct{}
+
+// TestPage_BudgetNeverExceeded is a smoke test of -max-requests under
+// retries, a whole page at a time: a server that drops every request on a
+// reused connection makes the client retry on another. The race it covers
+// rarely shows here; TestDial_RefusedPastAllowance and
+// TestGet_RetryOnPooledConnNotWritten hold each guard deterministically.
+func TestPage_BudgetNeverExceeded(t *testing.T) {
+	var mu sync.Mutex
+	asked := 0
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		served := r.Context().Value(servedKey{}).(*int) // requests this connection carried
+		mu.Lock()
+		asked++
+		*served++
+		reused := *served > 1
+		mu.Unlock()
+		if reused {
+			if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				_ = c.Close() // a pooled connection closed before answering
+			}
+			return
+		}
+		if r.URL.Path == "/" {
+			var b strings.Builder
+			for i := range 12 {
+				fmt.Fprintf(&b, `<script src="/s%d.js"></script>`, i)
+			}
+			_, _ = fmt.Fprint(w, b.String())
+			return
+		}
+		_, _ = fmt.Fprint(w, `x()`)
+	}))
+	srv.Config.ConnContext = func(ctx context.Context, _ net.Conn) context.Context {
+		return context.WithValue(ctx, servedKey{}, new(int))
+	}
+	srv.Start()
+	defer srv.Close()
+	o := options()
+	o.MaxRequests = 6
+	for i := range 500 {
+		mu.Lock()
+		asked = 0
+		mu.Unlock()
+		f := New(o) // no cache shared between pages: every page asks the server
+		_, err := f.Page(t.Context(), srv.URL+"/")
+		f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		n := asked
+		mu.Unlock()
+		if n > o.MaxRequests {
+			t.Fatalf("page %d: %d requests for a limit of %d", i, n, o.MaxRequests)
+		}
+	}
+}
+
+// TestGet_RetryPastAllowanceNotWritten makes the race deterministic: the
+// server drops the request a pooled connection carries, the transport
+// retries it on a new connection, and the cancel that should stop that
+// retry is made to lose its race with the write. The connection itself
+// must refuse to write it, over plain HTTP and beneath TLS.
+func TestGet_RetryPastAllowanceNotWritten(t *testing.T) {
+	for _, tls := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tls=%v", tls), func(t *testing.T) { retryPastAllowance(t, tls) })
+	}
+}
+
+func retryPastAllowance(t *testing.T, tls bool) {
+	cancelOnOverflow = false
+	defer func() { cancelOnOverflow = true }()
+	var mu sync.Mutex
+	asked := 0
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		served := r.Context().Value(servedKey{}).(*int)
+		mu.Lock()
+		asked++
+		*served++
+		reused := *served > 1
+		mu.Unlock()
+		if reused {
+			if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				_ = c.Close()
+			}
+			return
+		}
+		_, _ = fmt.Fprint(w, `x()`)
+	}))
+	srv.Config.ConnContext = func(ctx context.Context, _ net.Conn) context.Context {
+		return context.WithValue(ctx, servedKey{}, new(int))
+	}
+	o := options()
+	if tls {
+		srv.StartTLS()
+		o.Insecure = true
+	} else {
+		srv.Start()
+	}
+	defer srv.Close()
+	f := New(o)
+	defer f.Close()
+	u, _ := url.Parse(srv.URL + "/a.js")
+	p := &page{given: u, final: u, private: true, scope: All}
+	if _, err := f.get(t.Context(), p, u, 1<<10, 5, false); err != nil {
+		t.Fatal(err) // leaves its connection idle in the pool
+	}
+	mu.Lock()
+	before := asked
+	mu.Unlock()
+	b, _ := url.Parse(srv.URL + "/b.js")
+	_, err := f.get(t.Context(), p, b, 1<<10, 1, false)
+	mu.Lock()
+	sent := asked - before
+	mu.Unlock()
+	if sent > 1 || !errors.Is(err, errLimit) {
+		t.Errorf("%d requests written for an allowance of 1: %v", sent, err)
+	}
+}
+
+// TestGuardConn_RefusesPastAllowance holds the guard itself: a socket
+// carrying a request past its allowance writes nothing; for one within it,
+// or for no request yet (a proxy's CONNECT), it writes.
+func TestGuardConn_RefusesPastAllowance(t *testing.T) {
+	a, b := net.Pipe()
+	defer func() { _ = a.Close(); _ = b.Close() }()
+	g := &guardConn{Conn: a}
+	go func() { _, _ = io.Copy(io.Discard, b) }()
+	if _, err := g.Write([]byte("CONNECT")); err != nil {
+		t.Errorf("no request yet: %v", err)
+	}
+	within := &reqState{allowed: 1, conns: 1}
+	g.carry(within)
+	if _, err := g.Write([]byte("GET /a")); err != nil {
+		t.Errorf("within the allowance: %v", err)
+	}
+	g.carry(&reqState{allowed: 1, conns: 2, overflow: true})
+	if n, err := g.Write([]byte("GET /b")); n != 0 || !errors.Is(err, errLimit) {
+		t.Errorf("past the allowance: wrote %d, %v", n, err)
+	}
+}
+
+// TestGuardOf_Unwraps finds the socket under what a request is handed -
+// TLS, TLS inside a proxy's TLS - and nothing under a wrapper it cannot
+// see through, which the trace then refuses to use.
+func TestGuardOf_Unwraps(t *testing.T) {
+	a, b := net.Pipe()
+	defer func() { _ = a.Close(); _ = b.Close() }()
+	g := guard(a)
+	inner := tls.Client(g, &tls.Config{InsecureSkipVerify: true}) // no handshake is made
+	outer := tls.Client(inner, &tls.Config{InsecureSkipVerify: true})
+	for name, c := range map[string]net.Conn{"socket": g, "TLS": inner, "TLS in TLS": outer} {
+		if guardOf(c) != g {
+			t.Errorf("%s: socket not found", name)
+		}
+	}
+	if guardOf(opaqueConn{g}) != nil {
+		t.Error("a wrapper with no way under it was taken for the socket")
+	}
+}
+
+type opaqueConn struct{ net.Conn }
+
+// countConns starts srv counting the connections clients open to it, and
+// returns the count.
+func countConns(srv *httptest.Server) func() int {
+	var mu sync.Mutex
+	n := 0
+	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			mu.Lock()
+			n++
+			mu.Unlock()
+		}
+	}
+	return func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return n
+	}
+}
+
+// dropReused is a server that answers the first request on each
+// connection and drops any later one, as a server closing a pooled
+// connection does; asked counts the requests it was sent.
+func dropReused(t *testing.T, before func(*httptest.Server)) (srv *httptest.Server, asked func() int) {
+	t.Helper()
+	var mu sync.Mutex
+	n := 0
+	srv = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		served := r.Context().Value(servedKey{}).(*int)
+		mu.Lock()
+		n++
+		*served++
+		reused := *served > 1
+		mu.Unlock()
+		if r.URL.Path == "/hold" {
+			time.Sleep(100 * time.Millisecond) // two at once open two connections
+		}
+		if reused {
+			if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				_ = c.Close()
+			}
+			return
+		}
+		_, _ = fmt.Fprint(w, `x()`)
+	}))
+	srv.Config.ConnContext = func(ctx context.Context, _ net.Conn) context.Context {
+		return context.WithValue(ctx, servedKey{}, new(int))
+	}
+	if before != nil {
+		before(srv)
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	return srv, func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return n
+	}
+}
+
+// TestDial_RefusedPastAllowance: a retry past the allowance opens no
+// connection at all - no handshake, no name sent in a TLS hello.
+func TestDial_RefusedPastAllowance(t *testing.T) {
+	var conns func() int
+	srv, asked := dropReused(t, func(s *httptest.Server) { conns = countConns(s) })
+	f := New(options())
+	defer f.Close()
+	p := privatePage(srv.URL)
+	if _, err := f.get(t.Context(), p, mustURL(srv.URL+"/a.js"), 1<<10, 5, false); err != nil {
+		t.Fatal(err) // leaves its connection idle in the pool
+	}
+	c0, a0 := conns(), asked()
+	_, err := f.get(t.Context(), p, mustURL(srv.URL+"/b.js"), 1<<10, 1, false)
+	if opened, sent := conns()-c0, asked()-a0; opened != 0 || sent != 1 || !errors.Is(err, errLimit) {
+		t.Errorf("past the allowance: %d connections opened, %d requests sent, %v", opened, sent, err)
+	}
+}
+
+// TestGet_RetryOnPooledConnNotWritten: a retry the transport makes on
+// another connection already in the pool needs no dial, so only the socket
+// can refuse it; the cancel is made to lose its race.
+func TestGet_RetryOnPooledConnNotWritten(t *testing.T) {
+	cancelOnOverflow = false
+	defer func() { cancelOnOverflow = true }()
+	srv, asked := dropReused(t, nil)
+	f := New(options())
+	defer f.Close()
+	p := privatePage(srv.URL)
+	var wg sync.WaitGroup
+	for i := range 2 { // two at once: two connections left idle
+		wg.Go(func() {
+			if _, err := f.get(t.Context(), p, mustURL(fmt.Sprintf("%s/hold?%d", srv.URL, i)), 1<<10, 5, false); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	a0 := asked()
+	_, err := f.get(t.Context(), p, mustURL(srv.URL+"/b.js"), 1<<10, 1, false)
+	if sent := asked() - a0; sent > 1 || !errors.Is(err, errLimit) {
+		t.Errorf("%d requests written for an allowance of 1: %v", sent, err)
+	}
+}
+
+// TestFetcher_CloseReleasesIdle: Close closes the connections left idle.
+func TestFetcher_CloseReleasesIdle(t *testing.T) {
+	var mu sync.Mutex
+	open := 0
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `x()`)
+	}))
+	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch st {
+		case http.StateNew:
+			open++
+		case http.StateClosed, http.StateHijacked:
+			open--
+		default:
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+	f := New(options())
+	if _, err := f.get(t.Context(), privatePage(srv.URL), mustURL(srv.URL+"/a.js"), 1<<10, 5, false); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		n := open
+		mu.Unlock()
+		if n == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d connections still open after Close", n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func mustURL(s string) *url.URL {
+	u, err := url.Parse(s)
+	if err != nil {
+		panic(err)
+	}
+	return u
+}
+
+func privatePage(at string) *page {
+	u := mustURL(at)
+	return &page{given: u, final: u, private: true, scope: All}
+}
+
+// TestTrace_UnguardedRefused: a connection whose socket the guard cannot
+// find under it is not used - the request is cancelled and said to be.
+func TestTrace_UnguardedRefused(t *testing.T) {
+	a, b := net.Pipe()
+	defer func() { _ = a.Close(); _ = b.Close() }()
+	ctx, st := withState(t.Context(), 5, false)
+	httptrace.ContextClientTrace(ctx).GotConn(httptrace.GotConnInfo{Conn: opaqueConn{guard(a)}})
+	if !st.unguarded || ctx.Err() == nil {
+		t.Errorf("unguarded %v, cancelled %v", st.unguarded, ctx.Err() != nil)
+	}
+}
+
+// TestReqState_DoneReleasesItsSocket: a request that is done lets go of
+// its socket, and leaves alone a socket another request now carries.
+func TestReqState_DoneReleasesItsSocket(t *testing.T) {
+	a, b := net.Pipe()
+	defer func() { _ = a.Close(); _ = b.Close() }()
+	g := guard(a).(*guardConn) //nolint:forcetypeassert // guard returns a *guardConn
+	first, second := &reqState{guard: g}, &reqState{guard: g}
+	g.carry(first)
+	first.done()
+	if g.s != nil {
+		t.Error("a request that is done still holds its socket")
+	}
+	g.carry(second)
+	first.done()
+	if g.s != second {
+		t.Error("a request that is done let go of another's socket")
+	}
+}
+
+// TestGet_ReleasesItsConnection: once a request is read, the connection
+// left idle in the pool holds no request.
+func TestGet_ReleasesItsConnection(t *testing.T) {
+	s := serve(t, map[string]string{"/a.js": `x()`}, false)
+	f := New(options())
+	defer f.Close()
+	tr := f.private.Transport.(*paced).next.(*http.Transport) //nolint:forcetypeassert // as New builds it
+	var mu sync.Mutex
+	var socks []*guardConn
+	dial := tr.DialContext
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := dial(ctx, network, addr)
+		if g, ok := c.(*guardConn); ok {
+			mu.Lock()
+			socks = append(socks, g)
+			mu.Unlock()
+		}
+		return c, err
+	}
+	if _, err := f.get(t.Context(), privatePage(s.URL), mustURL(s.URL+"/a.js"), 1<<10, 5, false); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(socks) == 0 {
+		t.Fatal("no connection was dialled")
+	}
+	for _, g := range socks {
+		g.mu.Lock()
+		held := g.s != nil
+		g.mu.Unlock()
+		if held {
+			t.Error("an idle connection still holds the request it carried")
+		}
+	}
+}
+
+// TestReqState_Stopped names why the trace stopped a request - a cancel
+// alone would say only that the request was cancelled - and whether the
+// connections it used stand as counted.
+func TestReqState_Stopped(t *testing.T) {
+	for i, c := range []struct {
+		s       *reqState
+		want    error
+		counted bool
+	}{
+		{&reqState{unguarded: true, overflow: true}, errUnguarded, false},
+		{&reqState{refused: true, overflow: true}, errPrivate, false},
+		{&reqState{overflow: true}, errLimit, true},
+		{&reqState{}, nil, false},
+	} {
+		if err, counted := c.s.stopped(); !errors.Is(err, c.want) || err == nil && c.want != nil || counted != c.counted {
+			t.Errorf("row %d: %v, %v; want %v, %v", i, err, counted, c.want, c.counted)
+		}
+	}
+}
+
+// TestGet_UnguardedSaysSo: a request on a connection whose socket the
+// guard cannot find fails as that, not as a bare cancellation.
+func TestGet_UnguardedSaysSo(t *testing.T) {
+	s := serve(t, map[string]string{"/a.js": `x()`}, false)
+	f := New(options())
+	defer f.Close()
+	tr := f.private.Transport.(*paced).next.(*http.Transport) //nolint:forcetypeassert // as New builds it
+	dial := tr.DialContext
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return opaqueConn{c}, nil
+	}
+	if _, err := f.get(t.Context(), privatePage(s.URL), mustURL(s.URL+"/a.js"), 1<<10, 5, false); !errors.Is(err, errUnguarded) {
+		t.Errorf("err = %v", err)
 	}
 }
