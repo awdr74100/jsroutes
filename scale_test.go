@@ -148,7 +148,9 @@ var scaleInputs = map[string]func(n int) string{
 // TestResolve_Scales holds every input of scaleInputs to growing as its
 // size does, on any machine: eight times the input may take at most
 // twelve times as long - eight is linear, sixty-four quadratic - and with
-// a deadline of 100 ms the larger returns within twice that. Each is read
+// a deadline of 100 ms the larger returns within twice that. The smaller
+// is grown until it takes 5 ms, the best of five runs, so that a coarse
+// clock or a busy runner does not decide. Each is read
 // as a classic script and as a module, whose top-level names are its own
 // and so are followed further.
 func TestResolve_Scales(t *testing.T) {
@@ -157,7 +159,7 @@ func TestResolve_Scales(t *testing.T) {
 	}
 	timed := func(src string, d time.Duration) time.Duration {
 		best := time.Duration(1 << 62)
-		for range 3 {
+		for range 5 {
 			ctx, cancel := context.WithTimeout(t.Context(), d)
 			start := time.Now()
 			Resolve(ctx, []Script{{URL: site + "a.js", Source: src}}, nil)
@@ -166,12 +168,18 @@ func TestResolve_Scales(t *testing.T) {
 		}
 		return best
 	}
-	const n = 250
 	for name, g := range scaleInputs {
 		for _, form := range []string{"", "export{};"} {
 			t.Run(fmt.Sprintf("%s %q", name, form), func(t *testing.T) {
-				small, large := form+g(n), form+g(8*n)
-				t1, t8 := timed(small, time.Minute), timed(large, time.Minute)
+				// a base long enough to measure on a coarse or busy clock
+				n := 250
+				t1 := timed(form+g(n), time.Minute)
+				for t1 < 5*time.Millisecond && n < 2000 {
+					n *= 2
+					t1 = timed(form+g(n), time.Minute)
+				}
+				large := form + g(8*n)
+				t8 := timed(large, time.Minute)
 				// below 20 ms what is measured is mostly what any read costs
 				if t8 > 20*time.Millisecond && t8 > 12*t1 {
 					t.Errorf("%v at n, %v at 8n: %.1f times as long", t1, t8, float64(t8)/float64(t1))
