@@ -96,15 +96,15 @@ func TestResolve_Clients(t *testing.T) {
 		{"options a parameter's default holds", []string{`a.js: function g(cfg=[o]){cfg[0].baseURL=window.X}const o={baseURL:"/api/v1"};g();const c=axios.create(o);c.get("/users/list")`}, nil},
 		{"a script's global options another script writes", []string{`a.js: var o={baseURL:"/api/v1"};
 function mk(){var c=axios.create(o);c.get("/users/list")}`, `b.js: o.baseURL=window.API;mk();`}, nil},
-		{"an injected client: a subclass hands an injected client's defaults on", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}} const api=axios.create({baseURL:"/api/v1"});class T extends S{constructor(h){super(h);configure(this.h.defaults)}}export const s=new S(api);`}, nil},
-		{"an injected client: the instance handed on", []string{`a.js: class S{constructor(h){this.h=h;configure(this)}list(){return this.h.get("/items/all")}}function configure(s){s.h.defaults.baseURL=window.B}const api=axios.create({baseURL:"/api/v1"});export const s=new S(api);s.list()`}, nil},
-		{"an injected client: the parameter's request interceptor set", []string{`a.js: class S{constructor(h){this.h=h;h.interceptors.request.use(c=>{c.baseURL=window.B;return c})}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});export const s=new S(api);s.list()`}, nil},
-		{"an injected client: an alias of this hands the client on", []string{`a.js: class S{constructor(h){this.h=h;const self=this;configure(self.h)}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});export const s=new S(api);s.list()`}, nil},
-		{"an injected client: a field read by a key not known", []string{`a.js: class S{constructor(h){this.h=h}init(k){configure(this[k])}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});export const s=new S(api);s.list()`}, nil},
-		{"an injected client: the client read by a computed key and handed on", []string{`a.js: class S{constructor(h){this.h=h}init(){configure(this["h"])}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});export const s=new S(api);s.list()`}, nil},
-		{"an injected client: the parameter's defaults written", []string{`a.js: class S{constructor(h){this.h=h;h.defaults.baseURL=window.B}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});export const s=new S(api);s.list()`}, nil},
-		{"an injected client: the parameter given to a second field handed on", []string{`a.js: class S{constructor(h){this.h=h;this.o=h;configure(this.o.defaults)}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});export const s=new S(api);s.list()`}, nil},
-		{"an injected client: the parameter given to a second field written", []string{`a.js: class S{constructor(h){this.h=h;this.o=h}init(){this.o.defaults.baseURL=window.B}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});export const s=new S(api);s.list()`}, nil},
+		{"an injected client: a subclass hands an injected client's defaults on", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}} const api=axios.create({baseURL:"/api/v1"});class T extends S{constructor(h){super(h);configure(this.h.defaults)}}const s=new S(api);`}, nil},
+		{"an injected client: the instance handed on", []string{`a.js: class S{constructor(h){this.h=h;configure(this)}list(){return this.h.get("/items/all")}}function configure(s){s.h.defaults.baseURL=window.B}const api=axios.create({baseURL:"/api/v1"});const s=new S(api);s.list()`}, nil},
+		{"an injected client: the parameter's request interceptor set", []string{`a.js: class S{constructor(h){this.h=h;h.interceptors.request.use(c=>{c.baseURL=window.B;return c})}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});const s=new S(api);s.list()`}, nil},
+		{"an injected client: an alias of this hands the client on", []string{`a.js: class S{constructor(h){this.h=h;const self=this;configure(self.h)}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});const s=new S(api);s.list()`}, nil},
+		{"an injected client: a field read by a key not known", []string{`a.js: class S{constructor(h){this.h=h}init(k){configure(this[k])}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});const s=new S(api);s.list()`}, nil},
+		{"an injected client: the client read by a computed key and handed on", []string{`a.js: class S{constructor(h){this.h=h}init(){configure(this["h"])}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});const s=new S(api);s.list()`}, nil},
+		{"an injected client: the parameter's defaults written", []string{`a.js: class S{constructor(h){this.h=h;h.defaults.baseURL=window.B}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});const s=new S(api);s.list()`}, nil},
+		{"an injected client: the parameter given to a second field handed on", []string{`a.js: class S{constructor(h){this.h=h;this.o=h;configure(this.o.defaults)}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});const s=new S(api);s.list()`}, nil},
+		{"an injected client: the parameter given to a second field written", []string{`a.js: class S{constructor(h){this.h=h;this.o=h}init(){this.o.defaults.baseURL=window.B}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});const s=new S(api);s.list()`}, nil},
 		{"a handed-in function beside an object holding a client", []string{`a.js: class S{constructor(h){this.http=h}list(){return this.http.get("/users/list")}}const api=axios.create({baseURL:"/api/v1"}); function setup(http){return new S(http)} register(setup, {client: api})`}, nil},
 		{"a handed-in function beside a global's member", []string{`a.js: class S{constructor(h){this.http=h}list(){return this.http.get("/users/list")}}const api=axios.create({baseURL:"/api/v1"}); function setup(http){return new S(http)} register(setup, window.api)`}, nil},
 		{"a handed-in function beside a member the scripts give a client", []string{`a.js: class S{constructor(h){this.http=h}list(){return this.http.get("/users/list")}}const api=axios.create({baseURL:"/api/v1"}); window.api=api; function setup(http){return new S(http)} register(setup, window.api)`}, nil},
@@ -118,10 +118,100 @@ function mk(){var c=axios.create(o);c.get("/users/list")}`, `b.js: o.baseURL=win
 		{"functions handing themselves on with a client (r6)", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}const plugin={install(app,http){app.use(plugin,http);app.s=new S(http)}}`}, nil},
 		{"functions handing themselves on with a client (r7)", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}function A(p){on("x",B,p);return new S(p)}function B(q){on("y",A,q)}`}, nil},
 		{"functions handing themselves on with a client (r8)", []string{`a.js: class Api{constructor(http){this.http=http}status(){return this.http.get("/jobs/status")}}function poll(http){new Api(http).status();setTimeout(poll,5000,http)}`}, nil},
-		{"an injected client: a subclass that only sends", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});class T extends S{constructor(h){super(h);this.ready=true}}export const s=new S(api);s.list()`}, []string{"GET /api/v1/items/all"}},
-		{"an injected client: an alias of this that hands no client on", []string{`a.js: class S{constructor(h){this.h=h}list(){const self=this;self.ready=true;self.log(1);return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});export const s=new S(api);s.list()`}, []string{"GET /api/v1/items/all"}},
+		{"an injected client: a class another extends", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});class T extends S{constructor(h){super(h);this.ready=true}}const s=new S(api);s.list()`}, nil},
+		{"an injected client: an alias of this", []string{`a.js: class S{constructor(h){this.h=h}list(){const self=this;self.ready=true;self.log(1);return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});const s=new S(api);s.list()`}, nil},
 		{"a script's global options no other script names", []string{`a.js: var o={baseURL:"/api/v1"};function mk(){var c=axios.create(o);c.get("/users/list")}`, `b.js: mk();`}, []string{"GET /api/v1/users/list"}},
-		{"a handed-in function beside a framework's member", []string{`a.js: import Vue from "vue";class S{constructor(h){this.http=h}list(){return this.http.get("/users/list")}}function setup(http){return new S(http)}Vue.use(setup,Vue.prototype.$http)`}, []string{"GET /users/list"}},
+		{"a handed-in function beside a framework's member", []string{`a.js: import Vue from "vue";class S{constructor(h){this.http=h}list(){return this.http.get("/users/list")}}function setup(http){return new S(http)}Vue.use(setup,Vue.prototype.$http)`}, nil},
+		{"an injected client given inline, the instance let go", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}
+new S(axios.create({baseURL:"/api/v1"}));`}, []string{"GET /api/v1/items/all"}},
+		{"an injected client given inline beside another client", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}
+new S(axios.create({baseURL:"https://api.x.com/v2"}));const z=axios.create({baseURL:"/zz"});z.get("/q")`}, []string{"GET /zz/q", "GET https://api.x.com/v2/items/all"}},
+		{"an injected client given a named client, the instance let go", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}
+const api=axios.create({baseURL:"/api/v1"});
+new S(api);`}, []string{"GET /api/v1/items/all"}},
+		{"a handed-in function beside a member of the scripts' object", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}} const api=axios.create({baseURL:'/api/v1'}); const cfg={api:api}; function plugin(p){return new S(p)} app.use(plugin, cfg.api)`}, nil},
+		{"a handed-in function beside a member of an object made of a client", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}} const cfg={api:axios.create({baseURL:'https://api.example.com'})}; function plugin(p){return new S(p)} app.use(plugin, cfg.api)`}, nil},
+		{"an injected client: a method added on the prototype", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}
+S.prototype.m=function(){this.h.defaults.baseURL="/other"};
+new S(axios.create({baseURL:"/api/v1"}));`}, nil},
+		{"an injected client: the instance's field reached", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}
+const s=new S(axios.create({baseURL:"/api/v1"}));
+s.h.defaults.baseURL="/other";`}, nil},
+		{"an injected client: the instance's field replaced", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}
+const s=new S(axios.create({baseURL:"/api/v1"}));
+s.h=axios.create({baseURL:"/other"});`}, nil},
+		{"an injected client: the client destructured in a method", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")} x(){const {defaults}=this.h;defaults.baseURL="/other"}}
+new S(axios.create({baseURL:"/api/v1"}));`}, nil},
+		{"an injected client: a class bound to a name and extended", []string{`a.js: const S = class {constructor(h){this.h=h}list(){return this.h.get("/items/all")}};
+class B extends S{x(){this.h.defaults.baseURL="/other"}}
+new S(axios.create({baseURL:"/api/v1"}));`}, nil},
+		{"an injected client: a subclass changing the parameter before super", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}
+class B extends S{constructor(h){h.defaults.baseURL="/other";super(h)}}
+new S(axios.create({baseURL:"/api/v1"}));`}, nil},
+		{"an injected client: a subclass exported", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}
+class B extends S{}
+new S(axios.create({baseURL:"/api/v1"}));
+export {B};`}, nil},
+		{"an injected client: the instance assigned to", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}
+const s = new S(axios.create({baseURL:"/api/v1"}));
+Object.assign(s, {h: axios.create({baseURL:"/other"})});`}, nil},
+		{"an injected client: the base a destructuring target", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")} x(o){[this.h.defaults.baseURL]=o}}
+new S(axios.create({baseURL:"/api/v1"}));`}, nil},
+		{"an injected client: the base an object pattern's target", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")} x(o){({u:this.h.defaults.baseURL}=o)}}
+new S(axios.create({baseURL:"/api/v1"}));`}, nil},
+		{"an injected client: a method added on the prototype, a named client", []string{`a.js: const api=axios.create({baseURL:"/api/v1"});
+class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}
+S.prototype.m=function(){this.h.defaults.baseURL="/other"};
+new S(api);`}, nil},
+		{"an injected client: the instance's field reached, a named client", []string{`a.js: const api=axios.create({baseURL:"/api/v1"});
+class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}
+const s=new S(api);
+s.h.defaults.baseURL="/other";`}, nil},
+		{"an injected client: the instance's field replaced, a named client", []string{`a.js: const api=axios.create({baseURL:"/api/v1"});
+class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}
+const s=new S(api);
+s.h=axios.create({baseURL:"/other"});`}, nil},
+		{"an injected client: the instance assigned to, a named client", []string{`a.js: const api=axios.create({baseURL:"/api/v1"});
+class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}
+const s = new S(api);
+Object.assign(s, {h: axios.create({baseURL:"/other"})});`}, nil},
+		{"an injected client: the base a destructuring target, a named client", []string{`a.js: const api=axios.create({baseURL:"/api/v1"});
+class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")} x(o){[this.h.defaults.baseURL]=o}}
+new S(api);`}, nil},
+		{"an injected client: the base an object pattern's target, a named client", []string{`a.js: const api=axios.create({baseURL:"/api/v1"});
+class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")} x(o){({u:this.h.defaults.baseURL}=o)}}
+new S(api);`}, nil},
+		{"options written through the global object", []string{`a.js: var o={baseURL:"/api/v1"};var c=axios.create(o);c.get("/items/all"); window.o.baseURL='/other';`}, nil},
+		{"options written by a string key", []string{`a.js: var o={baseURL:"/api/v1"};var c=axios.create(o);c.get("/items/all"); o['baseURL']='/other';`}, nil},
+		{"options bound to another name", []string{`a.js: var o={baseURL:"/api/v1"};var c=axios.create(o);c.get("/items/all"); const p=o; p.baseURL='/other'`}, nil},
+		{"options a for-in target", []string{`a.js: var o={baseURL:"/api/v1"};var c=axios.create(o);c.get("/items/all"); for (o.baseURL in xs);`}, nil},
+		{"options deleted", []string{`a.js: var o={baseURL:"/api/v1"};var c=axios.create(o);c.get("/items/all"); delete o.baseURL;`}, nil},
+		{"options written in a parameter's default", []string{`a.js: const o={baseURL:'/api/v1'};function f(x=(o.baseURL='/other')){} const c=axios.create(o);c.get('/items/all')`}, nil},
+		{"a script's global options written as window's member", []string{`a.js: var o={baseURL:"/api/v1"};var c=axios.create(o);c.get("/items/all");`, `b.js: window.o.baseURL="/other";`}, nil},
+		{"a script's global options written as self's member", []string{`p.js: var o={baseURL:"/api/v1"};var c=axios.create(o);c.get("/items/all");`, `q.js: self.o.baseURL="/x"`}, nil},
+		{"a script's global options written as the top's this member", []string{`p.js: var o={baseURL:"/api/v1"};var c=axios.create(o);c.get("/items/all");`, `r.js: this.o.baseURL="/x"`}, nil},
+		{"a script's global options written by window's string key", []string{`p.js: var o={baseURL:"/api/v1"};var c=axios.create(o);c.get("/items/all");`, `s.js: window["o"].baseURL="/x"`}, nil},
+		{"a script's global options assigned to through window", []string{`p.js: var o={baseURL:"/api/v1"};var c=axios.create(o);c.get("/items/all");`, `u.js: Object.assign(window.o,{baseURL:"/x"})`}, nil},
+		{"options exported and written by an importer", []string{`m.js: const o={baseURL:'/api/v1'};const c=axios.create(o);c.get('/items/all');export {o}`, `n.js: import {o} from "./m.js"; o.baseURL="/other"`}, nil},
+		{"options exported as default and written by an importer", []string{`m2.js: const o={baseURL:'/api/v1'};const c=axios.create(o);c.get('/items/all');export default o`, `n2.js: import q from "./m2.js"; q.baseURL="/other"`}, nil},
+		{"options exported and written through a namespace", []string{`m3.js: export const o={baseURL:'/api/v1'};`, `n3.js: import * as M from "./m3.js"; M.o.baseURL="/other"; const c=axios.create(M.o); c.get("/items/all")`}, nil},
+		{"an injected client: an instance stored as a member only methods are called on", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});app.prototype.$s=new S(api);function f(){return this.$s.list()}`}, []string{"GET /api/v1/items/all"}},
+		{"an injected client: an instance stored as a member whose field is read", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});app.prototype.$s=new S(api);function f(){this.$s.h.defaults.baseURL=x}`}, nil},
+		{"an injected client: an instance returned", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});function make(){return new S(api)}`}, nil},
+		{"an injected client: a named client handed on", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});configure(api);new S(api)`}, nil},
+		{"an injected client: a named client's request method called", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});api.get("/ping");new S(api)`}, []string{"GET /api/v1/items/all", "GET /api/v1/ping"}},
+		{"an injected client: a framework's static block with an escaped name", []string{"a.js: var R=(()=>{class e{constructor(t){this.http=t}getAll(){return this.http.get(\"/tags\")}static{this.\\u0275fac=function(r){return new(r||e)(i(T))}}}return e})();"}, []string{"GET /tags"}},
+		{"an injected client: a static method called on the class", []string{`a.js: class S{constructor(h){this.h=h}list(){S.q(1);return this.h.get("/items/all")}static q(x){return x}}const api=axios.create({baseURL:"/api/v1"});app.prototype.$s=new S(api)`}, []string{"GET /api/v1/items/all"}},
+		{"an injected client: an instance declared, given later and stored", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});let s;const p={install(e){s=new S(api),e.prototype.$s=s}};function f(){return s.list()}`}, []string{"GET /api/v1/items/all"}},
+		{"an injected client: an instance declared, given later and handed on", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});let s;const p={install(e){s=new S(api),e.prototype.$s=s}};configure(s)`}, nil},
+		{"an injected client: a class handed on by call", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});S.call(o,other);new S(api)`}, nil},
+		{"an injected client: a class that extends another", []string{`a.js: class B{reset(){this.h.defaults.baseURL=x}}class S extends B{constructor(h){super();this.h=h}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});new S(api)`}, nil},
+		{"an injected client: a class exported and made here", []string{`a.js: export class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});new S(api)`}, nil},
+		{"an injected client: a member of the client read", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}init(){keep(this.h.a.b)}}const api=axios.create({baseURL:"/api/v1"});new S(api)`}, nil},
+		{"an injected client: a stored instance's member reached elsewhere", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});let s;const p={install(e){s=new S(api),e.prototype.$s=s}};function g(){this.$s.h.defaults.baseURL=x}`}, nil},
+		{"an injected client: a named client exported", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}export const api=axios.create({baseURL:"/api/v1"});new S(api)`}, nil},
+		{"an injected client: a named client's request interceptor set", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});api.interceptors.request.use(c=>{c.baseURL=window.B;return c});new S(api)`}, nil},
+		{"a plugin given a member of the scripts' object", []string{`a.js: class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}const cfg={api:axios.create({baseURL:"/api/v1"})};function plugin(app,p){app.prototype.$s=new S(p)}app.use(plugin,cfg.api)`}, nil},
 		{"an injected client, as frameworks hand one in", []string{`a.js: class S{constructor(h){this.http=h}list(){return this.http.get("/api/owners")}}`}, []string{"GET /api/owners"}},
 		// a function only the framework calls is handed a client with no
 		// base the scripts show - unless the scripts hand it on themselves,
@@ -132,14 +222,14 @@ function mk(){var c=axios.create(o);c.get("/users/list")}`, `b.js: o.baseURL=win
 		{"a plugin given a client whose base is not read", []string{`a.js: const api=axios.create({baseURL:cfg.url});class S{constructor(h){this.http=h}list(){return this.http.get("/users/list")}} const p={install(e,{http:a}){e.prototype.$s=new S(a)}};Vue.use(p,{http:api})`}, nil},
 		{"a function handed a client by another name", []string{`a.js: class S{constructor(h){this.http=h}list(){return this.http.get("/users/list")}} function setup(http){return new S(http)}const api=axios.create({baseURL:"/api/v1"});const make=setup;export const svc=make(api)`}, nil},
 		{"a function mapped over clients", []string{`a.js: class S{constructor(h){this.http=h}list(){return this.http.get("/users/list")}} function setup(http){return new S(http)}const api=axios.create({baseURL:"/api/v1"});export const svc=[api].map(setup)[0]`}, nil},
-		{"a function handed to the framework alone", []string{`a.js: class S{constructor(h){this.http=h}list(){return this.http.get("/users/list")}} function setup(http){return new S(http)}const api=axios.create({baseURL:"/api/v1"});register(setup)`}, []string{"GET /users/list"}},
+		{"a function handed to the framework, returning the instance", []string{`a.js: class S{constructor(h){this.http=h}list(){return this.http.get("/users/list")}} function setup(http){return new S(http)}const api=axios.create({baseURL:"/api/v1"});register(setup)`}, nil},
 		// an injected client the class hands on could be given another base
-		{"an injected client's defaults assigned to", []string{`a.js: class S{constructor(h){this.h=h;Object.assign(this.h.defaults,{baseURL:window.B})}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});export const s=new S(api);s.list()`}, nil},
-		{"an injected client's defaults handed on", []string{`a.js: class S{constructor(h){this.h=h;configure(this.h.defaults)}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});export const s=new S(api);s.list()`}, nil},
-		{"an injected client handed on", []string{`a.js: class S{constructor(h){this.h=h;setup(this.h)}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});export const s=new S(api);s.list()`}, nil},
-		{"an injected client's defaults bound to a name", []string{`a.js: class S{constructor(h){this.h=h;const d=this.h.defaults;d.baseURL=window.B}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});export const s=new S(api);s.list()`}, nil},
-		{"an injected client's parameter handed on", []string{`a.js: class S{constructor(h){configure(h.defaults);this.h=h}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});export const s=new S(api);s.list()`}, nil},
-		{"an injected client's headers handed on", []string{`a.js: class S{constructor(h){this.h=h;setAuth(this.h.defaults.headers.common)}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});export const s=new S(api);s.list()`}, []string{"GET /api/v1/items/all"}},
+		{"an injected client's defaults assigned to", []string{`a.js: class S{constructor(h){this.h=h;Object.assign(this.h.defaults,{baseURL:window.B})}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});const s=new S(api);s.list()`}, nil},
+		{"an injected client's defaults handed on", []string{`a.js: class S{constructor(h){this.h=h;configure(this.h.defaults)}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});const s=new S(api);s.list()`}, nil},
+		{"an injected client handed on", []string{`a.js: class S{constructor(h){this.h=h;setup(this.h)}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});const s=new S(api);s.list()`}, nil},
+		{"an injected client's defaults bound to a name", []string{`a.js: class S{constructor(h){this.h=h;const d=this.h.defaults;d.baseURL=window.B}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});const s=new S(api);s.list()`}, nil},
+		{"an injected client's parameter handed on", []string{`a.js: class S{constructor(h){configure(h.defaults);this.h=h}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});const s=new S(api);s.list()`}, nil},
+		{"an injected client's headers handed on", []string{`a.js: class S{constructor(h){this.h=h;setAuth(this.h.defaults.headers.common)}list(){return this.h.get("/items/all")}}const api=axios.create({baseURL:"/api/v1"});const s=new S(api);s.list()`}, []string{"GET /api/v1/items/all"}},
 		{"an instance a member of an object holds", []string{`a.js: class C{constructor(e){this.b=e}get(e){return fetch(this.b+e)}}const m={x:new C("https://x.test")};m.x.get("/orders/list")`}, nil},
 		// compiled classes: a field written in a callback, or through an
 		// alias of this, is not what the constructor gave it

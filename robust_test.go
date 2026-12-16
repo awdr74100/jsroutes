@@ -1,6 +1,7 @@
 package jsroutes
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 	"slices"
@@ -161,6 +162,26 @@ func TestResolve_Linear(t *testing.T) {
 		// what could change its base is read once for the binding
 		{"options made into many clients", `const o={baseURL:"/api/v1",timeout:1};` + rep(`log(o.timeout);`, 8000) +
 			seq(8000, func(i int) string { return fmt.Sprintf(`const c%d=axios.create(o);c%d.get("/u%d/list");`, i, i, i) }), 0},
+		// a function handed on many times over to the one before it, a
+		// fan nested deep: each parameter read once, not once per path
+		{"functions handing each other on, fanned out", `class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}function F0(p){return new S(p)}` +
+			seq(2000, func(i int) string {
+				return fmt.Sprintf("function F%d(q){%s}", i+1, rep(fmt.Sprintf("reg(F%d,q);", i), 10))
+			}) + "reg(F2000,1);", 0},
+		// the same, the instance kept, so that each parameter is followed:
+		// as many paths as 10^10, read once each
+		{"functions handing each other on to a kept instance", `class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}function F0(p){app.prototype.$s=new S(p)}` +
+			seq(10, func(i int) string {
+				return fmt.Sprintf("function F%d(q){%s}", i+1, rep(fmt.Sprintf("reg(F%d,q);", i), 10))
+			}) + "reg(F10,1);", 0},
+		// many classes, each made with clients of its own: each class's
+		// name read once
+		{"many injected classes", seq(4000, func(i int) string {
+			return fmt.Sprintf(`class S%d{constructor(h){this.h=h}m(){return this.h.get("/c%d/x")}}new S%d(axios.create({baseURL:"/a%d"}));`, i, i, i, i)
+		}), 0},
+		// arrows curried thousands deep: a parameter is a binding, looked
+		// up nowhere
+		{"curried arrows", "const B=\"/api\";const g=" + seq(20000, func(i int) string { return fmt.Sprintf("a%d=>", i) }) + "fetch(B+\"/y\"+a0);", 0},
 		// 40000 took 0.65 s here and over 1.5 s on a busy CI runner; at
 		// 20000 a linear read has room to spare, and one that grows with the
 		// square of the chain still takes minutes
@@ -178,6 +199,62 @@ func TestResolve_Linear(t *testing.T) {
 			}
 			if !raceOn && d > 1500*time.Millisecond {
 				t.Errorf("%d KB read in %v", len(c.src)>>10, d)
+			}
+		})
+	}
+}
+
+// TestResolve_Deadline holds Resolve to its context: inputs that take long
+// to read - or took long once - return soon after a short deadline, with
+// what was found by then.
+func TestResolve_Deadline(t *testing.T) {
+	if raceOn {
+		t.Skip("timing")
+	}
+	seq := func(n int, f func(i int) string) string {
+		var b strings.Builder
+		for i := range n {
+			b.WriteString(f(i))
+		}
+		return b.String()
+	}
+	ns := func(n int) []Script {
+		var out []Script
+		for i := range n {
+			out = append(out, Script{URL: fmt.Sprintf("%sn%d.js", site, i), Source: fmt.Sprintf("import * as a from './n%d.js';import * as b from './n%d.js';import * as c from './n%d.js';export {a,b,c};export const v='/v'", i+1, i+1, i+1)})
+		}
+		return append(out, Script{URL: fmt.Sprintf("%sn%d.js", site, n), Source: "export const v='/api'"},
+			Script{URL: site + "main.js", Source: "import * as root from './n0.js';window.x=root;fetch(root.v+'/z')"})
+	}
+	one := func(src string) []Script { return []Script{{URL: site + "a.js", Source: src}} }
+	for _, c := range []struct {
+		name    string
+		scripts []Script
+	}{
+		{"a fan of functions handing each other on", one(`class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}function F0(p){app.prototype.$s=new S(p)}` +
+			seq(10, func(i int) string {
+				return fmt.Sprintf("function F%d(q){%s}", i+1, strings.Repeat(fmt.Sprintf("reg(F%d,q);", i), 10))
+			}) + "reg(F10,1);")},
+		{"namespaces re-exported three ways", ns(16)},
+		{"defaults calling each other through their arguments", one(seq(20000, func(i int) string {
+			if i == 0 {
+				return "function r0(a,b){return a+b}"
+			}
+			return fmt.Sprintf("function r%d(a,b=r%d(a,a)){return r%d(b,r%d(a,b))}", i, i-1, i-1, i-1)
+		}) + "fetch(r19999('/api'))")},
+		{"functions defaulting to each other", one(seq(20000, func(i int) string {
+			return fmt.Sprintf("function m%d(p,q=m%d(p)){return m%d(p+'/a',q)}", i, (i+1)%20000, (i+1)%20000)
+		}) + "fetch(m0('/api'))")},
+		{"curried arrows", one("const B='/api';const g=" + seq(40000, func(i int) string { return fmt.Sprintf("a%d=>", i) }) + "fetch(B+'/y'+a0);")},
+		{"calls nested in their arguments", one(`function f(a){return "/p"+a}fetch(` + strings.Repeat("f(", 80000) + `"/x"` + strings.Repeat(")", 80000) + ")")},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
+			start := time.Now()
+			Resolve(ctx, c.scripts, nil)
+			if d := time.Since(start); d > time.Second {
+				t.Errorf("returned %v after a deadline of 100ms", d)
 			}
 		})
 	}

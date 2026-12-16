@@ -519,8 +519,19 @@ func deepWrite(f *file, j int) bool {
 // written again elsewhere is not what its constructor gave it. It runs
 // once a file's scopes are settled, which aliases need.
 func aliasWrites(f *file) {
+	// only a name some binding gives this can be an alias of it: the rest
+	// are not looked up, which would walk every scope around each
+	aliases := map[string]bool{}
+	for i, t := range f.ts {
+		if t.id("this") && f.at(i-1).p("=") && f.at(i-2).k == kID {
+			aliases[f.at(i-2).v] = true
+		}
+	}
+	if len(aliases) == 0 {
+		return
+	}
 	for i := range f.ts {
-		if !thisAlias(f, i) || f.at(i-1).p(".") {
+		if t := f.ts[i]; t.k != kID || !aliases[t.v] || f.at(i-1).p(".") || !thisAlias(f, i) {
 			continue
 		}
 		c := f.top.classAt(i)

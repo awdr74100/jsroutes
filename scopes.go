@@ -183,11 +183,16 @@ func (u *unit) settledOwner(name string) *unit {
 	if len(path) < 4 {
 		return found // a short walk is cheaper than caching it
 	}
-	for _, s := range path {
-		if s.owners == nil {
-			s.owners = map[string]*unit{}
+	// kept where the walk started, and at every 16th scope on the way, so
+	// a walk from deeper stops there: scopes nested n deep, each naming
+	// what the ones around it bind, keep n*n/16 entries, not n*n
+	for k, s := range path {
+		if k == 0 || k%16 == 15 {
+			if s.owners == nil {
+				s.owners = map[string]*unit{}
+			}
+			s.owners[name] = found
 		}
-		s.owners[name] = found
 	}
 	return found
 }

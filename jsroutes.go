@@ -189,7 +189,10 @@ func read(ctx context.Context, s Script, resolve func(from, spec string) string)
 	}
 	f.settled = true
 	picks(f)
-	escapes(f)
+	escapes(ctx, f)
+	if ctx.Err() != nil {
+		return nil
+	}
 	aliasWrites(f)
 	return f
 }
@@ -259,6 +262,9 @@ func (u *unit) settle() {
 func (r *resolver) spread() {
 	for _, u := range r.units {
 		for _, o := range u.outward {
+			if r.over() {
+				return
+			}
 			r.change(o, 0)
 		}
 	}
@@ -276,7 +282,7 @@ func (r *resolver) usedAlone(files []*file) map[memoKey]bool {
 				return out
 			}
 			prev, next := f.at(i-1), f.at(i+1)
-			if t.k != kID || prev.p(".") || prev.p("?.") || prev.p("+") || next.p("+") || next.p("=") ||
+			if t.k != kID || prev.p(".") || prev.p("?.") || prev.p("+") || next.p("+") || next.p("=") || next.p("=>") ||
 				prev.k == kID && (declarators[prev.v] || prev.v == "import" || prev.v == "as") || next.id("as") ||
 				inImportList(f, i) || inExportList(f, i) || clientBaseAt(f, i) {
 				continue
@@ -339,6 +345,9 @@ func (r *resolver) definition(k memoKey) memoKey {
 // a name bound to a primitive, such as a string, cannot change by
 // escaping. An escaped namespace exposes every name it exports.
 func (r *resolver) change(o outward, depth int) {
+	if r.over() {
+		return
+	}
 	for range maxDepth {
 		m, ok := r.units[o.mod]
 		if !ok || depth > maxDepth {

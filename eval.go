@@ -107,12 +107,12 @@ type resolver struct {
 	scanning       bool                                 // the functions are read and filled: the scan reads the rest
 	news           map[*file]map[int][]int              // where each file makes instances of its classes: see newCalls
 	agreed         map[fieldKey]agreed                  // the client each injected field holds: see agreedClient
-	handed         map[classKey]map[string]bool         // fields each class hands on: see handsOn
 	uses           map[*file]map[binding][]int32        // where each name is used, by file: see usesOf
-	handing        map[binding]bool                     // parameters handedIn is reading
+	handing        map[binding]bool                     // what handedIn found for each parameter, false while it is read
 	risky          map[binding][]int32                  // uses that could change options' base: see riskyUses
 	globals        map[string]bool                      // names some script uses unbound: see globalUse
-	extends        map[string][]fileClass               // classes by the name they extend: see subclasses
+	props          map[string]bool                      // member names mentioned other than to call a method: see memberUsedSafely
+	calledOn       map[string]map[string]bool           // methods called on a member of each name
 	paths          map[string]bool                      // member paths the scripts assign to: see memberWritten
 	changedNames   map[*file]map[boundName]bool         // names whose object something changes from outside: see changed
 	replaced       map[*file]map[methodKey]bool         // methods a file replaces: C.prototype.m = ..., this.m = ... in C

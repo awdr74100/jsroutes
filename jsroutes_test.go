@@ -460,6 +460,7 @@ func FuzzResolve(f *testing.F) {
 		`class S{constructor(h){this.h=h}l(){return this.h.get("/a/b")}}function A(p){reg(B,p);return new S(p)}function B(q){reg(A,q);return new S(q)}`,
 		`class S{constructor(h){this.h=h}l(){return this.h.get("/a/b")}}function poll(h){new S(h).l();setTimeout(poll,5,h)}`,
 		`class S{constructor(h){this.h=h}l(){return this.h.get("/a/b")}}const p={install(a,h){a.use(p,h);a.s=new S(h)}}`,
+		`class S{constructor(h){this.h=h}l(){return this.h.get("/a/b")}}function F0(p){app.$s=new S(p)}function F1(q){reg(F0,q);reg(F0,q)}function F2(q){reg(F1,q);reg(F1,q)}reg(F2,1)`,
 	} {
 		f.Add(s)
 	}
