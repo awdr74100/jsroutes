@@ -1277,7 +1277,7 @@ func (r *resolver) assigned(in *instance, cf *file, c *class, name string) (sp s
 		if ctor == nil || cf.unitAt(at).owner(p) != ctor {
 			return span{}, false, true // not a constructor's parameter
 		}
-		k := slices.Index(ctor.def.params, p)
+		k := ctor.paramIndex(p)
 		a, given := r.ctorArg(in, k)
 		if !given {
 			continue
@@ -1305,7 +1305,7 @@ func (r *resolver) assigned(in *instance, cf *file, c *class, name string) (sp s
 // ctor.
 func usesParams(f *file, sp span, ctor *unit) bool {
 	for j := sp.lo; j < sp.hi; j++ {
-		if t := f.ts[j]; t.k == kID && !f.at(j-1).p(".") && slices.Contains(ctor.def.params, t.v) && f.unitAt(j).owner(t.v) == ctor {
+		if t := f.ts[j]; t.k == kID && !f.at(j-1).p(".") && ctor.paramIndex(t.v) >= 0 && f.unitAt(j).owner(t.v) == ctor {
 			return true
 		}
 	}
@@ -1352,7 +1352,7 @@ func (r *resolver) ctorParam(in *instance, ctor *unit, f *file, i int, name stri
 	if in == nil || ctor == nil || f.unitAt(i).owner(name) != ctor {
 		return 0, false
 	}
-	k := slices.Index(ctor.def.params, name)
+	k := ctor.paramIndex(name)
 	return k, k >= 0
 }
 

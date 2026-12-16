@@ -171,7 +171,7 @@ func TestResolve_Linear(t *testing.T) {
 			}) + "reg(F2000,1);", 0},
 		// the same, the instance kept, so that each parameter is followed:
 		// as many paths as 10^10, read once each
-		{"functions handing each other on to a kept instance", `class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}function F0(p){app.prototype.$s=new S(p)}` +
+		{"functions handing each other on to a kept instance", `class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}function F0(p){const box={};box.s=new S(p);box.s.list()}` +
 			seq(10, func(i int) string {
 				return fmt.Sprintf("function F%d(q){%s}", i+1, rep(fmt.Sprintf("reg(F%d,q);", i), 10))
 			}) + "reg(F10,1);", 0},
@@ -232,7 +232,7 @@ func TestResolve_Deadline(t *testing.T) {
 		name    string
 		scripts []Script
 	}{
-		{"a fan of functions handing each other on", one(`class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}function F0(p){app.prototype.$s=new S(p)}` +
+		{"a fan of functions handing each other on", one(`class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}function F0(p){const box={};box.s=new S(p);box.s.list()}` +
 			seq(10, func(i int) string {
 				return fmt.Sprintf("function F%d(q){%s}", i+1, strings.Repeat(fmt.Sprintf("reg(F%d,q);", i), 10))
 			}) + "reg(F10,1);")},
@@ -279,7 +279,8 @@ func injectedPerfs() []struct{ name, src string } {
 		}
 		return b.String()
 	}
-	clientOf := func(body string) string { return "const api=axios.create({baseURL:'/api'});" + body }
+	// modules, so that their top-level names are their own
+	clientOf := func(body string) string { return "export{};const api=axios.create({baseURL:'/api'});" + body }
 	cls := "class S{constructor(h){this.h=h}static k(){}l(){return this.h.get('/i')}}"
 	return []struct{ name, src string }{
 		{"one client used fifty thousand times", clientOf(cls + strings.Repeat("new S(api).l();", 5000) + strings.Repeat("api.get('/x');", 50000))},
@@ -287,8 +288,8 @@ func injectedPerfs() []struct{ name, src string } {
 		{"one client given to many classes", clientOf(seq(8000, func(i int) string {
 			return fmt.Sprintf("class C%d{constructor(h){this.h=h}l(){return this.h.get('/i%d')}}new C%d(api);", i, i, i)
 		}))},
-		{"instances stored as many members", clientOf(seq(8000, func(i int) string {
-			return fmt.Sprintf("class C%d{constructor(h){this.h=h}l(){return this.h.get('/i%d')}}app.$c%d=new C%d(api);app.$c%d.l();", i, i, i, i, i)
+		{"instances stored as many members", clientOf("const box={};" + seq(8000, func(i int) string {
+			return fmt.Sprintf("class C%d{constructor(h){this.h=h}l(){return this.h.get('/i%d')}}box.$c%d=new C%d(api);box.$c%d.l();", i, i, i, i, i)
 		}))},
 		{"static calls beside instances", clientOf(cls + strings.Repeat("S.k();new S(api).l();", 8000))},
 		{"a class of many injected fields", clientOf("class S{constructor(" + seq(4000, func(i int) string { return fmt.Sprintf("a%d,", i) }) + "){" +

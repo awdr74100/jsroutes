@@ -26,6 +26,7 @@ type file struct {
 	scopeOf []int32        // innermost scope of each token
 	cls     []class        // classes, ordered by start
 	byName  map[string]int // each class name's index in cls, -1 for a name two classes have: see className
+	module  int            // 1 written as a module, -1 not, 0 not yet read: see esModule
 	settled bool           // bindings are final, so lookups may be cached
 	read    map[objKey]any // cached reads of object literals, by opening brace
 	funcs   *funcIndex     // functions, indexed on first use
@@ -222,6 +223,7 @@ type unit struct {
 	owners       map[string]*unit         // cached lookups: name to binding scope, nil if unbound
 	toks         []int32                  // tokens it owns, in order
 	methodWrites map[string][]methodWrite // what each name's method is set to here: see methodWritesOf
+	paramAt      map[string]int           // each parameter's index, -1 for a name only a pattern binds: see paramIndex
 }
 
 type span struct{ lo, hi int }
@@ -1031,4 +1033,34 @@ func thisless(f *file, sp span, key string) bool {
 		}
 	}
 	return true
+}
+
+// paramIndex returns the index of the parameter name of a function, or -1:
+// a function of thousands of parameters is not searched once for each.
+func (u *unit) paramIndex(name string) int {
+	if u.paramAt == nil {
+		u.paramAt = make(map[string]int, len(u.def.params))
+		for i, p := range u.def.params {
+			if _, seen := u.paramAt[p]; !seen && p != "" {
+				u.paramAt[p] = i
+			}
+		}
+		for _, p := range u.def.bound() {
+			if _, seen := u.paramAt[p]; !seen {
+				u.paramAt[p] = -1
+			}
+		}
+	}
+	if i, ok := u.paramAt[name]; ok {
+		return i
+	}
+	return -1
+}
+
+// bindsParam reports whether the function's parameters bind name, in any
+// pattern.
+func (u *unit) bindsParam(name string) bool {
+	u.paramIndex(name)
+	_, ok := u.paramAt[name]
+	return ok
 }

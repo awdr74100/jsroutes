@@ -111,8 +111,8 @@ type resolver struct {
 	handing        map[binding]bool                     // what handedIn found for each parameter, false while it is read
 	risky          map[binding][]int32                  // uses that could change options' base: see riskyUses
 	globals        map[string]bool                      // names some script uses unbound: see globalUse
-	props          map[string]bool                      // member names mentioned other than to call a method: see memberUsedSafely
-	calledOn       map[string]map[string]bool           // methods called on a member of each name
+	props          map[string]bool                      // member names mentioned other than to call a method: see memberReached
+	calledOn       map[string]*callSet                  // methods called on a member of each name
 	classes        map[classKey]*classInfo              // what the allowlist reads of each class: see classInfoOf
 	names          map[binding]reached                  // what can be done to an instance through each name: see nameReached
 	made           map[place]reached                    // what can be done to each instance made: see instanceUses
@@ -120,6 +120,8 @@ type resolver struct {
 	dyn            map[*file]bool                       // files with with or a direct eval: see dynamic
 	fromStrings    int                                  // whether a script makes code from a string, 0 not yet read: see codeMade
 	args           map[place][]int                      // where each argument of a call starts: see argStarts
+	containers     map[binding]bool                     // names reached only by named members: see containerSafe
+	newInsts       map[place]*instance                  // each new C(...) agreeOn reads: see madeInstance
 	paths          map[string]bool                      // member paths the scripts assign to: see memberWritten
 	changedNames   map[*file]map[boundName]bool         // names whose object something changes from outside: see changed
 	replaced       map[*file]map[methodKey]bool         // methods a file replaces: C.prototype.m = ..., this.m = ... in C

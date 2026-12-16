@@ -1,0 +1,2 @@
+go test fuzz v1
+string("class A{constructor(h){this.h=h,this.h.get(\"\")function")
