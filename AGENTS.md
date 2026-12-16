@@ -26,6 +26,7 @@ and never executes them.
 | `bench/clients`         | One module per HTTP client library, built with Vite and webpack.         |
 | `bench/apps`            | Real open-source apps in Docker, scored against their own OpenAPI documents. |
 | `bench/wrappers`        | Eleven real front ends calling their API through an object or class client of their own, truth from their source. |
+| `bench/gate`            | Two builds run over every real input, side by side: a crash, a slowdown or a route lost fails. |
 | `scripts/release.sh`    | Cutting a release.                                                       |
 
 ## Rules of the reader
@@ -81,9 +82,13 @@ task release    # cut a release (maintainers)
 ## Verifying a change
 
 1. `task check` passes.
-2. A change to the reader is measured before and after on `bench/realworld`,
-   `bench/clients`, and for larger changes `bench/apps`; no total may drop
-   and noise may not rise. Record both in the PR.
+2. A change to the reader or the fetcher passes `task bench:gate` (main
+   against the working tree, over every real input, the bench/apps snapshot
+   included): no crash, no timeout, no route lost that
+   `bench/gate/allow-removed.txt` does not explain, nothing twice as slow.
+   Its summary goes in the PR, with the totals of `bench/realworld`,
+   `bench/clients` and `bench/wrappers` before and after; no total may drop
+   and noise may not rise.
 3. Each new rule has a table row that finds a route and one that must not,
    and the second fails if the rule's guard is removed. Check this by
    breaking the guard and watching a test fail.

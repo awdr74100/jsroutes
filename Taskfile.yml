@@ -75,6 +75,11 @@ tasks:
       - bench/wrappers/build.sh
       - python3 -I bench/wrappers/score.py
 
+  bench:gate:
+    desc: Run REF (default origin/main) and the working tree over every real input; fails on a crash, a slowdown or a lost route
+    cmds:
+      - bench/gate/compare.sh {{.CLI_ARGS}}
+
   bench:apps:
     desc: Real open-source apps in Docker, scored against their OpenAPI documents (about 45 minutes)
     cmds:

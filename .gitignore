@@ -9,3 +9,4 @@
 /bench/clients/work/
 node_modules/
 /bench/wrappers/work/
+/bench/gate/inputs.local
