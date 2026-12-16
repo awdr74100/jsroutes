@@ -8,3 +8,4 @@
 /bench/clients/dist/
 /bench/clients/work/
 node_modules/
+/bench/wrappers/work/
