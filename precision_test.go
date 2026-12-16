@@ -26,7 +26,8 @@ func TestResolve_Precision(t *testing.T) {
 		{"a file name from an unknown under a CDN", []string{"a.js: const CDN=`https://cdn.x.test`;img.src=`${CDN}/${p.id}@2x.png`"}, nil},
 		// a base followed by an unknown without a slash is not a route
 		{"a base and a location's path", []string{`a.js: const B="/api";fetch(B+window.location.pathname)`}, nil},
-		{"a base and a parameter", []string{`a.js: const API="/api";const url=p=>API+p;fetch(url("/users"))`}, nil},
+		{"a base and a parameter", []string{`a.js: const API="/api";const url=p=>API+p;fetch(url(q))`}, nil},
+		{"a base and a parameter a call gives", []string{`a.js: const API="/api";const url=p=>API+p;fetch(url("/users"))`}, []string{"GET /api/users"}},
 		{"a base and a name not known", []string{`a.js: const B="/api/v1";const u=B+suffix;xhr.open(m,B+q)`}, nil},
 		{"a base, a slash, a name not known", []string{`a.js: const B="/api/v1";fetch(B+"/"+q)`}, []string{"GET /api/v1/{x}"}},
 		// GET only where the options cannot set another method

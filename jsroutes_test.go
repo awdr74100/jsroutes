@@ -74,6 +74,13 @@ func TestResolve(t *testing.T) {
 		{"a host that runs into an unknown", []string{"a.js: const p=x?'next':`v${V.major}`;fetch(`https://${p}.angular.dev`+'/errors/list');fetch(`https://api${n}.example.com/v1/items`)"}, []string{"GET https://next.angular.dev/errors/list"}},
 		{"a base and an object's member", []string{`a.js: const b="workshop/",r={X:"api/m/report"};const u=b+r.X;get(u)`}, []string{"workshop/api/m/report"}},
 		{"nested object", []string{`a.js: const c={api:{base:"/v2"}};x(c.api.base+"/users/list")`}, []string{"/v2/users/list"}},
+		{"a member written as a name", []string{`a.js: const N="/api",o={b:N,c:{d:1}};fetch(o.b+"/users/list")`}, []string{"GET /api/users/list"}},
+		{"a member a spread may set", []string{`a.js: const N="/api",o={b:N,...more};fetch(o.b+"/users/list")`}, nil},
+		// a helper returns what its call gives it
+		{"a helper given its arguments", []string{"a.js: const n=(a,b)=>`${a}/${b}`;axios.get(n(\"/api/labels\",id))"}, []string{"GET /api/labels/{x}"}},
+		{"an array joined", []string{`a.js: const n=(a,b)=>[a,b].join("/");axios.delete(n("/api/labels",id))`}, []string{"DELETE /api/labels/{x}"}},
+		{"a rest parameter joined, as many as a call gives", []string{`a.js: const n=(e,...t)=>[e,...t.map(e=>encodeURIComponent(e))].join("/");axios.get(n("/api/labels"));axios.put(n("/api/labels",a,b))`}, []string{"GET /api/labels", "PUT /api/labels/{x}/{x}"}},
+		{"a helper's argument a call leaves out is unknown", []string{`a.js: const H=e=>e;const V=H();const API="/api";fetch(API+"/users/"+V)`}, []string{"GET /api/users/{x}"}},
 		{"a whole URL sent is a route", []string{`a.js: fetch("/api/users")`}, []string{"GET /api/users"}},
 		{"a whole URL not sent is the literal reader's", []string{`a.js: x("/api/users")`}, nil},
 		{"a name sent alone", []string{`a.js: const b="/api/users";fetch(b)`}, []string{"GET /api/users"}},
@@ -244,6 +251,21 @@ func TestResolve(t *testing.T) {
 		{"options whose method the wrapper sets", []string{`a.js: function a(u,o){o=o||{};o.method="POST";return fetch(u,o)}function b(u,o){o??={};Object.assign(o,{method:"PUT"});return fetch(u,o)}function c(u,o){if(!o)o={};o.method=o.method||"DELETE";return fetch(u,o)}function d(u,o){o.method="POST";return fetch(u,o)}a("/api/a/list",{headers:{}});a("/api/b/list");b("/api/c/list",{body:"x"});c("/api/d/list",{credentials:"include"});c("/api/e/list",{method:"PATCH"});d("/api/f/list",{})`}, []string{"DELETE /api/d/list", "PATCH /api/e/list", "POST /api/a/list", "POST /api/b/list", "POST /api/f/list", "PUT /api/c/list"}},
 		{"options whose method is set where it cannot be read", []string{`a.js: function a(u,o){o.method=pick();return fetch(u,o)}function b(u,o){Object.assign(o,extra);return fetch(u,o)}function c(u,o){Object.assign(o,{headers:{}});return fetch(u,o)}a("/api/a/list",{method:"PUT"});a("/api/z/list");b("/api/b/list",{method:"PUT"});c("/api/c/list",{method:"PATCH"})`}, []string{"/api/a/list", "/api/b/list", "/api/z/list", "PATCH /api/c/list"}},
 		{"an API definition made through a bundle's call form, its endpoints chained", []string{"a.js: let i=(0,r.xP)({reducerPath:`legacyAPI`,baseQuery:(0,n.W)({baseURL:`/api`}),endpoints:()=>({})}).enhanceEndpoints({addTagTypes:[`a`]}).injectEndpoints({endpoints:e=>({listRoles:e.query({query:e=>({url:`/access-control/roles`})}),deleteRole:e.mutation({query:e=>({url:`/access-control/roles/${e.uid}`,method:`DELETE`})})})})"}, []string{"DELETE /api/access-control/roles/{x}", "GET /api/access-control/roles"}},
+		// object members as JavaScript reads them: the last of one name, a
+		// computed key written as a string, an accessor not read
+		{"a computed key written as a string, last", []string{`a.js: const N="/api";const q={b:N,["b"]:"/y"};fetch(q.b+"/orders/list")`}, []string{"GET /y/orders/list"}},
+		{"a member after a computed key", []string{`a.js: const N="/api";const o={["b"]:"/x",b:N};fetch(o.b+"/users/list")`}, []string{"GET /api/users/list"}},
+		{"a string member after a computed key", []string{`a.js: const o={b:"/x",["b"]:"/y"};fetch(o.b+"/users/list")`}, []string{"GET /y/users/list"}},
+		{"a computed key of a name's value, last", []string{`a.js: const N="/api",M="/v2";const q={b:N,["b"]:M};fetch(q.b+"/orders/list")`}, []string{"GET /v2/orders/list"}},
+		{"an accessor after a string member", []string{`a.js: const o={b:"/x",get b(){return window.X}};fetch(o.b+"/users/list")`}, nil},
+		{"an accessor of a member", []string{`a.js: const N="/api";const o={b:N,set b(v){window.X=v}};fetch(o.b+"/users/list")`}, nil},
+		{"a key worked out at run time", []string{`a.js: const k=g();const w={b:"/x",[k]:"/z"};fetch(w.b+"/items/list")`}, nil},
+		// what a call leaves out, and what it spreads
+		{"a helper's default, the argument left out", []string{"a.js: const u=(p,v=\"v1\")=>`/api/${v}${p}`;fetch(u(\"/users/list\"));fetch(u(\"/orders/list\",\"v2\"))"}, []string{"GET /api/v1/users/list", "GET /api/v2/orders/list"}},
+		{"arguments a helper joins", []string{`a.js: const j=(...p)=>["/api",...p].join("/");fetch(j("users","list"));fetch(j("orders","list"))`}, []string{"GET /api/orders/list", "GET /api/users/list"}},
+		// a query appended to a name keeps the path it holds
+		{"a query appended", []string{"a.js: function g(q){let u=\"/api/items/list\";q&&(u+=`?${q}`);return fetch(u)}g(x)"}, []string{"GET /api/items/list"}},
+		{"a path appended", []string{`a.js: function g(q){let u="/api/items/list";q&&(u+="/"+q);return fetch(u)}g(x)`}, nil},
 		{"a request described to a call", []string{"a.js: let r=`/api/pets/${id}`;send({path:r,method:`DELETE`})"}, []string{"DELETE /api/pets/{x}"}},
 		{"a request described and returned, for code that may add a base", []string{"a.js: let r=`/api/pets/${id}`;return{path:r,method:`DELETE`}"}, nil},
 		{"a router's path is no request", []string{`a.js: const B="/app";routes.push({path:B+"/settings",component:S})`}, []string{"/app/settings"}},

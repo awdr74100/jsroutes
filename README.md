@@ -169,7 +169,10 @@ Headers you give are only ever sent to the page's own site.
   where the scripts define the class and it sends.
 - **Your own code:** constants across files, client instances shared
   between modules, wrapper functions a few levels deep, interceptors that
-  add a base URL, environment-variable fallbacks.
+  add a base URL, environment-variable fallbacks; API clients written as a
+  class - each instance with the base its constructor is given, also
+  classes compiled for older browsers - or as an object of methods, and
+  helpers that build a URL from their arguments.
 
 When a value could be more than one thing, or a base is set where the code
 does not show it - from run-time configuration, say - jsroutes leaves the
@@ -184,7 +187,8 @@ written independently of jsroutes:
 
 | Benchmark | What it is | Literal strings alone | jsroutes |
 | --- | --- | --- | --- |
-| [`realworld`](bench/realworld) | 15 front ends of one app (React, Next.js, Angular with and without SSR, Vue 2 & 3, Svelte, TanStack Start, React Router 7 & 8, Nuxt 3, SolidStart, Qwik, Astro), truth from their source | 57 / 122 paths | **111 / 122 paths, 156 / 194 with the right method**, 8 routes not in the API |
+| [`realworld`](bench/realworld) | 15 front ends of one app (React, Next.js, Angular with and without SSR, Vue 2 & 3, Svelte, TanStack Start, React Router 7 & 8, Nuxt 3, SolidStart, Qwik, Astro), truth from their source | 57 / 122 paths | **122 / 122 paths, 192 / 194 with the right method**, 5 routes not in the API |
+| [`wrappers`](bench/wrappers) | 11 open-source front ends whose API client is a class or an object of their own, truth from their source | — | **124 / 216 with the right method, 0 printed with a wrong base** |
 | [`clients`](bench/clients) | one module per HTTP client library, built with Vite 8 and webpack 5 | — | **36–37 / 38 with the right method** |
 | [`apps`](bench/apps) | 19 open-source apps in Docker, read from their live page, truth from their own OpenAPI documents | 1197 / 2882 paths | **1511 / 2882 paths, 839 / 3803 routes with the right method** |
 

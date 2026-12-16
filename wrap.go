@@ -220,8 +220,25 @@ const fillsPerToken, fillsAtLeast = 4, 100_000
 
 // fillKey identifies a function and the arguments a call passes it.
 type fillKey struct {
-	g  *fn
-	in string
+	g    *fn
+	in   string
+	inst *instance // the instance a method is read for: its fields may differ
+}
+
+// instance is an object made by new C(...) of a class the scripts define,
+// bound once to a name: its methods read their fields with what its
+// constructor was given.
+type instance struct {
+	f        *file // where it is made
+	u        *unit
+	at       int // its new
+	cf       *file
+	cls      int    // its class's start in cf
+	args     *scope // its constructor's parameters, worked out once
+	done     bool
+	spans    []span // its constructor's arguments, as written; nil past a spread
+	opaque   bool   // changed after it was made: what this holds is unknown
+	replaced bool   // the method called is replaced: what runs is something else
 }
 
 // String encodes the arguments as a key: equal values give equal keys,
@@ -648,7 +665,7 @@ func (r *resolver) callsIn(f *file, fns map[fnKey]*fn, byScope map[*unit]*fn, ca
 				emit(f, at, path, method, query)
 			}
 			in := r.givenBy(f, u, c)
-			r.fill(fns, g, in, counted, filled, 0)
+			r.withInstance(c.key, func() { r.fill(fns, g, in, counted, filled, 0) })
 			r.feeds(f, c, in, paths)
 		}
 	}
@@ -745,6 +762,9 @@ func (r *resolver) sinkIn(fns map[fnKey]*fn, g *fn, i int) (sink, bool) {
 		sk.says = methodIn(f, e, "method", "type").at // {url, method: m}: m is read per call
 	} else if method == "" {
 		sk.says = optionSaid(f, end, "method") // {method: m}: m is read per call
+	}
+	if method == "" && f.at(i-1).p(",") && verbParam(f, i-2) && slices.Contains(g.params, f.at(i-2).v) {
+		sk.says = span{i - 2, i - 1} // request(m, url): the verb each call gives m
 	}
 	return sk, true
 }
@@ -1002,6 +1022,606 @@ func within(byScope map[*unit]*fn, u *unit, c call) bool {
 // for a method called on this that the class does not define, the class
 // it extends.
 func (r *resolver) callee(k fnKey) fnKey {
+	k = r.calleeName(k)
+	if m, ok := r.instanceMethod(k); ok {
+		return m
+	}
+	return k
+}
+
+// instanceMethod returns the method a call on an instance reaches: for
+// name.method where name is bound once to new C(...) and C is a class the
+// scripts define, C's method.
+func (r *resolver) instanceMethod(k fnKey) (fnKey, bool) {
+	head, member := cutDot(k.name)
+	if k.u == nil || member == "" || strings.Contains(member, ".") || k.u.bound[head] != 1 {
+		return fnKey{}, false
+	}
+	sp, ok := k.u.names[head]
+	if !ok {
+		return fnKey{}, false
+	}
+	f := k.u.f
+	if !f.at(sp.lo).id("new") || f.at(sp.lo+1).k != kID || !f.at(sp.lo+2).p("(") || f.closing(sp.lo+2)+1 != sp.hi {
+		return fnKey{}, false
+	}
+	cf, c := r.classNamed(f, sp.lo+1)
+	if c == nil {
+		return fnKey{}, false
+	}
+	return fnKey{f: cf, name: member, cls: c.lo}, true
+}
+
+// instanceOf returns the instance a call on name.method is made on, as
+// instanceMethod finds it.
+func (r *resolver) instanceOf(k fnKey) *instance {
+	k = r.calleeName(k)
+	head, member := cutDot(k.name)
+	if _, ok := r.instanceMethod(k); !ok || member == "" {
+		return nil
+	}
+	sp := k.u.names[head]
+	if in, ok := r.instances[sp]; ok {
+		return in
+	}
+	cf, c := r.classNamed(k.u.f, sp.lo+1)
+	in := &instance{f: k.u.f, u: k.u, at: sp.lo, cf: cf, cls: c.lo}
+	in.opaque = r.changed(k.u.f)[boundName{k.u, head}]
+	if r.instances == nil {
+		r.instances = map[span]*instance{}
+	}
+	r.instances[sp] = in
+	return in
+}
+
+// boundName is a name as the scope that binds it.
+type boundName struct {
+	u    *unit
+	name string
+}
+
+// methodKey is a method of a class.
+type methodKey struct {
+	cls  int
+	name string
+}
+
+// changed returns the names of f whose object something changes from
+// outside its methods: a member written (a.base = x, a.get = f), reached
+// past one member (a.http.defaults, a.x.y), indexed (a[k]), or handed to
+// Object.assign, Object.setPrototypeOf or Object.defineProperty. An
+// instance so changed may hold anything: what its methods send is not
+// read. One pass over the file, made once.
+func (r *resolver) changed(f *file) map[boundName]bool {
+	if m, ok := r.changedNames[f]; ok {
+		return m
+	}
+	m := map[boundName]bool{}
+	for i, t := range f.ts {
+		if t.k != kID || f.at(i-1).p(".") || f.at(i-1).p("?.") {
+			continue
+		}
+		hit := false
+		switch next := f.at(i + 1); {
+		case next.p("["):
+			hit = true
+		case (next.p(".") || next.p("?.")) && f.at(i+2).k == kID:
+			after := f.at(i + 3)
+			hit = after.k == kP && (assigns[after.v] || after.v == "++" || after.v == "--" || after.v == "." || after.v == "?." || after.v == "[")
+		case next.p(",") || next.p(")"):
+			callee := f.at(i - 2)
+			hit = f.at(i-1).p("(") && f.at(i-3).p(".") && f.at(i-4).id("Object") &&
+				(callee.id("assign") || callee.id("setPrototypeOf") || callee.id("defineProperty") || callee.id("defineProperties"))
+		}
+		if !hit {
+			continue
+		}
+		if o := f.unitAt(i).owner(t.v); o != nil {
+			m[boundName{o, t.v}] = true
+		}
+	}
+	if r.changedNames == nil {
+		r.changedNames = map[*file]map[boundName]bool{}
+	}
+	r.changedNames[f] = m
+	return m
+}
+
+// replacedMethods returns the methods of f's classes something replaces:
+// C.prototype.m = ... outside the class, or this.m = ... inside it, but
+// this.m = this.m.bind(this), which keeps the method. A call of a method
+// so replaced reaches something else.
+func (r *resolver) replacedMethods(f *file) map[methodKey]bool {
+	if m, ok := r.replaced[f]; ok {
+		return m
+	}
+	m := map[methodKey]bool{}
+	for i, t := range f.ts {
+		switch {
+		case t.k == kID && f.at(i+1).p(".") && f.at(i+2).id("prototype") && f.at(i+3).p(".") && f.at(i+4).k == kID && f.at(i+5).p("="):
+			if _, c := r.classNamed(f, i); c != nil {
+				m[methodKey{c.lo, f.at(i + 4).v}] = true
+			}
+		case t.id("this") && f.at(i+1).p(".") && f.at(i+2).k == kID && f.at(i+3).p("="):
+			name := f.at(i + 2).v
+			if f.at(i+4).id("this") && f.at(i+5).p(".") && f.at(i+6).id(name) && f.at(i+7).p(".") && f.at(i+8).id("bind") {
+				continue // this.m = this.m.bind(this): the same method
+			}
+			if c := f.top.classAt(i); c != nil {
+				m[methodKey{c.lo, name}] = true
+			}
+		}
+	}
+	if r.replaced == nil {
+		r.replaced = map[*file]map[methodKey]bool{}
+	}
+	r.replaced[f] = m
+	return m
+}
+
+// withInstance reads a call on an instance, or on this within a method of
+// the instance being read, with that instance; any other call leaves it.
+func (r *resolver) withInstance(k fnKey, read func()) {
+	if in := r.instanceOf(k); in != nil {
+		saved := r.inst
+		r.inst = in
+		if _, member := cutDot(r.calleeName(k).name); r.replacedMethods(in.cf)[methodKey{in.cls, member}] {
+			// the method called is replaced: what it sends is not read
+			o := *in
+			o.replaced = true
+			r.inst = &o
+		}
+		defer func() { r.inst = saved }()
+	}
+	read()
+}
+
+// instanceField says what client a request at i is sent through when it
+// is made on this.X while a method is read for an instance: applies says
+// whether it is; known whether that client can be read, with its base
+// (nil for a client with none). A field written more than once, set in a
+// way the reader cannot follow, or found only in a class further up than
+// it reads is not known: the route is left out, never sent without its
+// base.
+func (r *resolver) instanceField(f *file, i int) (base []string, known, applies bool) {
+	in := r.inst
+	if in == nil {
+		return nil, false, false
+	}
+	names, _ := clientAt(f, i)
+	if len(names) < 2 || names[0] != "this" {
+		return nil, false, false
+	}
+	if in.opaque || len(names) != 2 {
+		return nil, false, true
+	}
+	sf, sp, ctor, ok := r.instanceFieldSpan(in, names[1])
+	if !ok {
+		return nil, false, true
+	}
+	base, known = r.clientOf(sf, sp, in, ctor, 0)
+	return base, known, true
+}
+
+// maxSupers bounds the classes followed up an extends chain.
+const maxSupers = 5
+
+// instanceFieldSpan finds where field name of an instance is given: in its
+// class, or in a class it extends, up to maxSupers. ctor is the
+// constructor the value is written in, if any; a value written in a
+// constructor other than the instance's own may depend on what super()
+// passed, which is not followed, and is not known.
+func (r *resolver) instanceFieldSpan(in *instance, name string) (*file, span, *unit, bool) {
+	cf, c := in.cf, in.cf.classOf(in.cls)
+	for depth := 0; c != nil && depth <= maxSupers; depth++ {
+		if c.opaque {
+			return nil, span{}, nil, false
+		}
+		if len(c.assigns) > 0 {
+			if depth > 0 {
+				return nil, span{}, nil, false // what super() passed on is not followed
+			}
+			sp, override, unknown := r.assigned(in, cf, c, name)
+			if unknown {
+				return nil, span{}, nil, false
+			}
+			if override {
+				return in.f, sp, nil, true
+			}
+		}
+		if sp, ok := c.fields[name]; ok {
+			ctor := ctorUnit(cf, sp.lo, c)
+			if depth > 0 && ctor != nil && usesParams(cf, sp, ctor) {
+				return nil, span{}, nil, false
+			}
+			return cf, sp, ctor, true
+		}
+		if c.written[name] {
+			return nil, span{}, nil, false // written more than once
+		}
+		if c.super == "" {
+			return nil, span{}, nil, false // set nowhere the reader sees
+		}
+		cf, c = r.classByName(cf, cf.unitAt(c.lo-1), c.super)
+	}
+	return nil, span{}, nil, false
+}
+
+// assigned says what Object.assign(this, p), p a parameter of the
+// constructor, does to field name of the instance: override where the
+// object new C(...) passes sets it, at sp where the instance is made;
+// unknown where that object cannot be read. Passed nothing, the fields
+// keep what the class gives them.
+func (r *resolver) assigned(in *instance, cf *file, c *class, name string) (sp span, override, unknown bool) {
+	for _, at := range c.assigns {
+		p := cf.at(at).v
+		ctor := ctorUnit(cf, at, c)
+		if ctor == nil || cf.unitAt(at).owner(p) != ctor {
+			return span{}, false, true // not a constructor's parameter
+		}
+		k := slices.Index(ctor.def.params, p)
+		a, given := r.ctorArg(in, k)
+		if !given {
+			continue
+		}
+		f := in.f
+		if !f.at(a.lo).p("{") || f.closing(a.lo) != a.hi-1 {
+			return span{}, false, true
+		}
+		end := a.hi - 1
+		for m := a.lo + 1; m < end; m = exprEnd2(f, m, end) + 1 {
+			switch key := f.at(m); {
+			case key.p("..."):
+				return span{}, false, true
+			case (key.k == kID || key.k == kStr) && key.v == name && f.at(m+1).p(":"):
+				sp, override = span{m + 2, exprEnd2(f, m+2, end)}, true
+			case key.k == kID && key.v == name && (f.at(m+1).p(",") || f.at(m+1).p("}")):
+				sp, override = span{m, m + 1}, true
+			}
+		}
+	}
+	return sp, override, false
+}
+
+// usesParams reports whether the expression at sp names a parameter of
+// ctor.
+func usesParams(f *file, sp span, ctor *unit) bool {
+	for j := sp.lo; j < sp.hi; j++ {
+		if t := f.ts[j]; t.k == kID && !f.at(j-1).p(".") && slices.Contains(ctor.def.params, t.v) && f.unitAt(j).owner(t.v) == ctor {
+			return true
+		}
+	}
+	return false
+}
+
+// clientOf reads the client the expression at sp holds: its base, and
+// whether it can be read at all. A name bound to a client the scripts set
+// up, a constructor's parameter given one by new C(...), a library's
+// object (no base), or x.create({...}) with options it can read; anything
+// else - a call of a function, a member of something, options it cannot
+// see - is not known.
+func (r *resolver) clientOf(f *file, sp span, in *instance, ctor *unit, depth int) ([]string, bool) {
+	if depth > maxDepth || sp.hi <= sp.lo || sp.hi > len(f.ts) {
+		return nil, false
+	}
+	if sp.hi == sp.lo+1 && f.at(sp.lo).k == kID {
+		name := f.at(sp.lo).v
+		if k, ok := r.ctorParam(in, ctor, f, sp.lo, name); ok {
+			a, ok := r.ctorArg(in, k)
+			if !ok {
+				return nil, false
+			}
+			return r.clientOf(in.f, a, nil, nil, depth+1)
+		}
+		return r.namedClient(f, sp.lo, name, depth)
+	}
+	if f.at(sp.hi - 1).p(")") {
+		open := int(f.pair[sp.hi-1])
+		if open > sp.lo && makesClient(f, open) {
+			return r.madeClient(f, open, in, ctor)
+		}
+	}
+	return nil, false
+}
+
+// ctorParam reports whether name at i is a parameter of ctor that the
+// instance's new C(...) gives, and which; a parameter the constructor
+// writes again is no longer what it was given.
+func (r *resolver) ctorParam(in *instance, ctor *unit, f *file, i int, name string) (int, bool) {
+	if in == nil || ctor == nil || f.unitAt(i).owner(name) != ctor {
+		return 0, false
+	}
+	k := slices.Index(ctor.def.params, name)
+	return k, k >= 0
+}
+
+// namedClient reads the client a name holds where it is used at i.
+func (r *resolver) namedClient(f *file, i int, name string, depth int) ([]string, bool) {
+	u := f.unitAt(i)
+	o := u.owner(name)
+	if o == nil {
+		return nil, true // a global: a library's own object, with no base
+	}
+	if o.fn && (slices.Contains(o.params, name) || slices.Contains(o.def.names, name)) {
+		return nil, false // a parameter may be any client
+	}
+	key := r.clientKeyOf(u, []string{name}, i)
+	if r.poisoned[key] {
+		return nil, false
+	}
+	if b := r.clients[key]; b != nil {
+		return b, true
+	}
+	if imp, ok := o.imports[name]; ok && imp.mod != "" {
+		return nil, !r.unreadExport(imp, nil)
+	}
+	if o.bound[name] != 1 {
+		return nil, false
+	}
+	sp, ok := o.names[name]
+	if !ok {
+		return nil, false // destructured, or bound in a way not read
+	}
+	return r.clientOf(f, sp, nil, nil, depth+1)
+}
+
+// madeClient reads x.create(...) whose parenthesis is at open: its base
+// from options it can read - an object literal, a constructor's parameter
+// given one, a name bound to one - with x's own base where they set none.
+func (r *resolver) madeClient(f *file, open int, in *instance, ctor *unit) ([]string, bool) {
+	end := f.closing(open)
+	if open+1 == end {
+		return r.makerBase(f, open)
+	}
+	argEnd := exprEnd2(f, open+1, end)
+	a := span{open + 1, argEnd}
+	if f.at(a.lo).p("{") && f.closing(a.lo) == a.hi-1 {
+		return r.mergedBase(f, a.lo, in, ctor, open)
+	}
+	if a.hi == a.lo+1 && f.at(a.lo).k == kID {
+		if lit, lf, ok := r.objectArg(f, a.lo, in, ctor); ok {
+			return r.mergedBase(lf, lit, nil, nil, open)
+		}
+	}
+	return nil, false
+}
+
+// objectArg finds the object literal a name at i stands for: a
+// constructor's parameter given one by new C(...), or a name bound once
+// to one that nothing changes.
+func (r *resolver) objectArg(f *file, i int, in *instance, ctor *unit) (int, *file, bool) {
+	name := f.at(i).v
+	if k, ok := r.ctorParam(in, ctor, f, i, name); ok {
+		a, ok := r.ctorArg(in, k)
+		if !ok || !in.f.at(a.lo).p("{") || in.f.closing(a.lo) != a.hi-1 {
+			return 0, nil, false
+		}
+		return a.lo, in.f, true
+	}
+	o := f.unitAt(i).owner(name)
+	if o == nil || o.bound[name] != 1 || o.mutable[name] {
+		return 0, nil, false
+	}
+	sp, ok := o.names[name]
+	if !ok {
+		sp, ok = o.tally.value[name]
+	}
+	if !ok || !f.at(sp.lo).p("{") || f.closing(sp.lo) != sp.hi-1 {
+		return 0, nil, false
+	}
+	return sp.lo, f, true
+}
+
+// mergedBase reads the base an options object gives a client made at
+// made: its members in order, the last that sets a base winning, a spread
+// of an object literal it can find read in place, any other spread making
+// the base unknown until a later member sets it. No member setting one
+// leaves the maker's base.
+func (r *resolver) mergedBase(f *file, open int, in *instance, ctor *unit, made int) ([]string, bool) {
+	end := f.closing(open)
+	var base []string
+	set, known := false, true
+	for j := open + 1; j < end; j = exprEnd2(f, j, end) + 1 {
+		if f.at(j).p("...") {
+			if f.at(j+1).k == kID && exprEnd2(f, j+1, end) == j+2 {
+				if lit, lf, ok := r.objectArg(f, j+1, in, ctor); ok {
+					if b, s, k := r.mergedOwn(lf, lit); s {
+						base, set, known = b, true, k
+					}
+					continue
+				}
+			}
+			base, set, known = nil, true, false
+			continue
+		}
+		lo, key, ok := baseKeyAt(f, j)
+		if !ok || int(f.encl[j]) != open {
+			continue
+		}
+		v := r.optionValue(f, lo, exprEnd2(f, lo, end), in, ctor)
+		if key == "prefix" && v != nil && !addresses(v) {
+			return nil, false
+		}
+		base, set, known = v, true, v != nil && !anyUnknownButAbsent(v) && !slices.Contains(v, absent)
+	}
+	switch {
+	case !set:
+		return r.makerBase(f, made)
+	case !known:
+		return nil, false
+	}
+	return base, true
+}
+
+// mergedOwn is mergedBase for an object literal spread into options: only
+// its own members, read where it is written.
+func (r *resolver) mergedOwn(f *file, open int) (base []string, set, known bool) {
+	end := f.closing(open)
+	known = true
+	for j := open + 1; j < end; j = exprEnd2(f, j, end) + 1 {
+		if f.at(j).p("...") {
+			base, set, known = nil, true, false
+			continue
+		}
+		lo, _, ok := baseKeyAt(f, j)
+		if !ok || int(f.encl[j]) != open {
+			continue
+		}
+		v := r.optionValue(f, lo, exprEnd2(f, lo, end), nil, nil)
+		base, set, known = v, true, v != nil && !anyUnknownButAbsent(v) && !slices.Contains(v, absent)
+	}
+	return base, set, known
+}
+
+// optionValue evaluates an option's value: with what the instance's
+// constructor was given, where it is written in that constructor.
+func (r *resolver) optionValue(f *file, lo, hi int, in *instance, ctor *unit) []string {
+	if in != nil && ctor != nil {
+		saved := r.env
+		r.env = r.ctorScope(in, ctor)
+		defer func() { r.env = saved }()
+	}
+	return r.expression(f.unitAt(lo), f, lo, hi, lo, 0)
+}
+
+// makerBase is the base of the client x.create(...) at open is made from,
+// where its options set none: x's own, none for a library's object, or
+// unknown where x's base cannot be read.
+func (r *resolver) makerBase(f *file, open int) ([]string, bool) {
+	callee := open - 1
+	if f.at(callee).p(")") {
+		return nil, true // (0, a.createClient)(cfg): a library's factory
+	}
+	names, start := pathBefore(f, callee-2)
+	if names == nil {
+		return nil, true
+	}
+	key := r.receiver(f.unitAt(start), names, start)
+	if r.poisoned[key] {
+		return nil, false
+	}
+	return r.clients[key], true
+}
+
+// ctorArg returns the k-th argument the instance's new C(...) passes, as
+// written; there is none past a spread, or where the call passes fewer.
+func (r *resolver) ctorArg(in *instance, k int) (span, bool) {
+	if in.spans == nil {
+		f, open := in.f, in.at+2
+		end := f.closing(open)
+		in.spans = []span{}
+		for j := open + 1; j < end; {
+			stop := exprEnd2(f, j, end)
+			if f.at(j).p("...") {
+				break
+			}
+			in.spans = append(in.spans, span{j, stop})
+			j = stop + 1
+		}
+	}
+	if k >= len(in.spans) {
+		return span{}, false
+	}
+	return in.spans[k], true
+}
+
+// ctorScope returns the values the instance's constructor was given, by
+// its parameters: the arguments of new C(...), worked out where it is made.
+// A member of an object given before a spread may be overridden by it, and
+// is not known; the last of two members of one name is the value; a
+// parameter the constructor writes again is no longer what it was given.
+func (r *resolver) ctorScope(in *instance, ctor *unit) *scope {
+	if in.done {
+		return in.args
+	}
+	in.done = true
+	f, open := in.f, in.at+2
+	vals := map[string][]string{}
+	saved := r.env
+	r.env = nil
+	k := 0
+	for j := open + 1; j < f.closing(open) && k < len(ctor.def.params); k++ {
+		stop := exprEnd2(f, j, f.closing(open))
+		p := ctor.def.params[k]
+		if f.at(j).p("...") {
+			break // a spread: this and later parameters are not known
+		}
+		if f.at(j).p("{") && f.closing(j) == stop-1 && p != "" {
+			r.ctorMembers(in, j, stop, p, vals) // new C({root: base}): each member, read as o.root
+		} else if v := r.expression(in.u, f, j, stop, j, 0); v != nil {
+			vals[p] = v
+		}
+		j = stop + 1
+	}
+	r.ctorDefaults(ctor, k, vals)
+	ctorRewritten(ctor, vals)
+	r.env = saved
+	in.args = &scope{u: ctor, vals: vals}
+	return in.args
+}
+
+// ctorMembers reads an object new C(...) passes for parameter p, member
+// by member, as p.root: a member before a spread may be overridden by it,
+// and is not known; of two of one name, the last is the value.
+func (r *resolver) ctorMembers(in *instance, open, stop int, p string, vals map[string][]string) {
+	f := in.f
+	for m := open + 1; m < stop-1; m = exprEnd2(f, m, stop-1) + 1 {
+		if f.at(m).p("...") {
+			for name := range vals {
+				if strings.HasPrefix(name, p+".") {
+					vals[name] = []string{unknown}
+				}
+			}
+			continue
+		}
+		if key := f.at(m); (key.k == kID || key.k == kStr) && f.at(m+1).p(":") {
+			end := exprEnd2(f, m+2, stop-1)
+			v := r.expression(in.u, f, m+2, end, m+2, 0)
+			if v == nil {
+				v = []string{unknown}
+			}
+			vals[p+"."+key.v] = v
+		}
+	}
+	vals[p] = []string{unknown}
+}
+
+// ctorDefaults gives the parameters from the k-th on, which new C(...)
+// does not pass, their default, read where the constructor is, or
+// undefined.
+func (r *resolver) ctorDefaults(ctor *unit, k int, vals map[string][]string) {
+	for ; k < len(ctor.def.params); k++ {
+		p := ctor.def.params[k]
+		if _, given := vals[p]; p == "" || given {
+			continue
+		}
+		vals[p] = []string{absent}
+		if d, ok := ctor.def.defaults[p]; ok {
+			if v := r.expression(ctor, ctor.f, d.lo, d.hi, d.lo, 0); v != nil {
+				vals[p] = v
+			}
+		}
+	}
+}
+
+// ctorRewritten makes unknown a parameter the constructor writes again,
+// and what was read of its members: it is no longer what it was given.
+func ctorRewritten(ctor *unit, vals map[string][]string) {
+	for _, p := range ctor.def.params {
+		if p == "" || ctor.tally.given[p] <= 1 {
+			continue
+		}
+		for name := range vals {
+			if name == p || strings.HasPrefix(name, p+".") {
+				vals[name] = []string{unknown}
+			}
+		}
+	}
+}
+
+// calleeName is callee for a name: the name's own key, or for an imported
+// name the exported name in the exporting unit.
+func (r *resolver) calleeName(k fnKey) fnKey {
 	head, member := cutDot(k.name)
 	if k.u == nil {
 		return k
@@ -1070,7 +1690,7 @@ func (r *resolver) fill(fns map[fnKey]*fn, g *fn, in given, emit func(*file, int
 	// a function sends the same requests for the same arguments, so read
 	// it again only to go deeper than before. A nested function also reads
 	// its enclosing function's parameters, so it is read for every call.
-	key, pure := fillKey{g: g, in: in.String()}, !g.nested()
+	key, pure := fillKey{g: g, in: in.String(), inst: r.inst}, !g.nested()
 	if left := maxCalls - depth; pure {
 		if done, ok := r.filled[key]; ok && done >= left {
 			return
@@ -1114,7 +1734,7 @@ func (r *resolver) fill(fns map[fnKey]*fn, g *fn, in given, emit func(*file, int
 			emit(f, at, path, method, query)
 		}
 		in := r.givenBy(g.u.f, g.u.f.unitAt(c.at), c)
-		r.fill(fns, inner, in, counted, filled, depth+1)
+		r.withInstance(c.key, func() { r.fill(fns, inner, in, counted, filled, depth+1) })
 		r.feeds(g.u.f, c, in, paths)
 	}
 }
@@ -1132,6 +1752,17 @@ func (r *resolver) send(g *fn, s sink, method string, emit func(*file, int, stri
 			return // x.create({baseURL: unknown}).get(path)
 		}
 		key, base = "", made
+	}
+	if r.inst != nil && r.inst.replaced {
+		return // the method called is replaced: what runs is not this
+	}
+	if b, known, applies := r.instanceField(g.u.f, s.at); applies {
+		// the instance's own reading of this.http goes before what the
+		// file says of this.http for every instance
+		if !known {
+			return // this.http, a client the reader cannot follow: its base is unknown
+		}
+		key, base = "", b
 	}
 	if v != nil && base != nil {
 		var routed bool
@@ -1445,6 +2076,26 @@ func (r *resolver) callsFetch(fns map[fnKey]*fn, f *file, i int) bool {
 // calledAt returns the function called by the call whose first argument
 // is at i.
 func (r *resolver) calledAt(fns map[fnKey]*fn, f *file, i int) *fn {
+	if f.at(i - 1).p(",") {
+		// a later argument: this.request("GET", url) calls what the first
+		// argument's call does. Once the functions are read, only where that
+		// call sent it (r.fed); otherwise the scan reads the call as written
+		e := int(f.encl[i])
+		if e < 0 || !f.ts[e].p("(") {
+			return nil
+		}
+		if r.scanning && !r.fed[f][i] {
+			// not sent by any reading of the call: the call is read as written,
+			// unless the function joins something to that argument, which
+			// the call as written would leave out
+			g := r.calledAt(fns, f, e+1)
+			if g == nil || !g.joinsParam(argIndex(f, e, i)) {
+				return nil
+			}
+			return g
+		}
+		i = e + 1
+	}
 	if !f.at(i - 1).p("(") {
 		return nil
 	}
@@ -1464,6 +2115,36 @@ func (r *resolver) calledAt(fns map[fnKey]*fn, f *file, i int) *fn {
 		}
 	}
 	return nil
+}
+
+// argIndex returns which argument of the call whose parenthesis is at open
+// starts at i.
+func argIndex(f *file, open, i int) int {
+	k := 0
+	for j := open + 1; j < i && j < f.closing(open); j = exprEnd2(f, j, f.closing(open)) + 1 {
+		k++
+	}
+	return k
+}
+
+// joinsParam reports whether a request of the function sends its k-th
+// parameter joined to something else: base + path, not path alone.
+func (g *fn) joinsParam(k int) bool {
+	if k >= len(g.params) || g.params[k] == "" {
+		return false
+	}
+	p := g.params[k]
+	for _, s := range g.sinks {
+		if len(s.nodes) < 2 {
+			continue
+		}
+		for _, n := range s.nodes {
+			if n.k == 'r' && len(n.names) > 0 && n.names[0] == p {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // optionsNamed reads fetch(address, name) where name is bound in an
@@ -1605,11 +2286,20 @@ func callAt(f *file, i int) (call, bool) {
 // defines, or one a module in the scripts exports under the name it is
 // imported by.
 func (r *resolver) classNamed(f *file, i int) (*file, *class) {
-	name := f.at(i).v
+	return r.classByName(f, f.unitAt(i), f.at(i).v)
+}
+
+// classByName is classNamed for a name as seen from u. A class of the file
+// counts only where the name is its binding there: a parameter or a local
+// of the same name is something else.
+func (r *resolver) classByName(f *file, u *unit, name string) (*file, *class) {
 	if c := f.className(name); c != nil {
+		if u.owner(name) != f.unitAt(c.lo-1).owner(name) {
+			return nil, nil
+		}
 		return f, c
 	}
-	o := f.unitAt(i).owner(name)
+	o := u.owner(name)
 	if o == nil {
 		return nil, nil
 	}

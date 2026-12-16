@@ -4,6 +4,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strings"
 )
 
 // file is a parsed script. For each token it records the matching bracket
@@ -201,21 +202,22 @@ type unit struct {
 	params []string
 	parent *unit
 
-	bound   map[string]int      // number of times each name is bound here
-	names   map[string]span     // names bound once, and the expression they are bound to
-	picks   map[string]picked   // names destructured from a member path: {k: e} = a.b gives e a.b.k
-	objects map[string]object   // names bound once to an object literal of strings
-	imports map[string]imported // names bound by an import
-	exports map[string]exported // exports, by exported name
-	mutable map[string]bool     // names whose object may be changed
-	outward []outward           // effects on other units' exports
-	fn      bool                // a function scope, read for one call at a time
-	block   bool                // a block or for loop with let, const or class of its own
-	tally   tally               // values given to its names
-	idx     int                 // index among the file's scopes
-	def     definition          // a function's definition
-	owners  map[string]*unit    // cached lookups: name to binding scope, nil if unbound
-	toks    []int32             // tokens it owns, in order
+	bound    map[string]int      // number of times each name is bound here
+	names    map[string]span     // names bound once, and the expression they are bound to
+	picks    map[string]picked   // names destructured from a member path: {k: e} = a.b gives e a.b.k
+	objects  map[string]object   // names bound once to an object literal of strings
+	literals map[string]span     // names bound once to an object literal, where it is written
+	imports  map[string]imported // names bound by an import
+	exports  map[string]exported // exports, by exported name
+	mutable  map[string]bool     // names whose object may be changed
+	outward  []outward           // effects on other units' exports
+	fn       bool                // a function scope, read for one call at a time
+	block    bool                // a block or for loop with let, const or class of its own
+	tally    tally               // values given to its names
+	idx      int                 // index among the file's scopes
+	def      definition          // a function's definition
+	owners   map[string]*unit    // cached lookups: name to binding scope, nil if unbound
+	toks     []int32             // tokens it owns, in order
 }
 
 type span struct{ lo, hi int }
@@ -366,6 +368,8 @@ func writtenAt(f *file, i int) {
 		// an instance property of a class, not a name
 	case tk.k == kID && next.k == kP && assigns[next.v]:
 		switch {
+		case next.v == "+=" && appendsQuery(f, i+2):
+			// u += "?" + params: a query appended keeps the path u holds
 		case next.v != "=":
 			write(f, i, tk.v, nil)
 		case selfReplace(f, i):
@@ -387,6 +391,22 @@ func writtenAt(f *file, i int) {
 			writePattern(f, open, i)
 		}
 	}
+}
+
+// appendsQuery reports whether the expression at j starts a query string:
+// "?..." or `?${...}`, or the same with "&".
+func appendsQuery(f *file, j int) bool {
+	t := f.at(j)
+	switch t.k {
+	case kStr:
+		return strings.HasPrefix(t.v, "?") || strings.HasPrefix(t.v, "&")
+	case kTpl:
+		if ps := t.parts(); len(ps) > 0 && !ps[0].expr {
+			return strings.HasPrefix(ps[0].s, "?") || strings.HasPrefix(ps[0].s, "&")
+		}
+	default:
+	}
+	return false
 }
 
 // selfReplace reports whether the assignment to the name at i assigns it
@@ -444,7 +464,23 @@ func writePattern(f *file, open, shut int) {
 // declaration.
 func declaredPattern(f *file, open int) bool {
 	prev := f.at(open - 1)
-	return prev.k == kID && declarators[prev.v] || prev.p(",") && inDeclaration(f, open, 0)
+	return prev.k == kID && declarators[prev.v] || prev.p(",") && inDeclaration(f, open, 0) || inParams(f, open)
+}
+
+// inParams reports whether the pattern at open is a parameter of a
+// function, ({signal: n} = {}) => ...: its = gives a default, and the
+// names it binds are the function's, never a write to the scope around.
+func inParams(f *file, open int) bool {
+	e := int(f.encl[open])
+	if e < 0 || !f.ts[e].p("(") {
+		return false
+	}
+	after := f.at(f.closing(e) + 1)
+	if after.p("=>") {
+		return true
+	}
+	before := f.at(e - 1)
+	return after.p("{") && (before.id("function") || before.k == kID && !controls[before.v])
 }
 
 // settleNames computes from a scope's tally how many values each name is
@@ -471,7 +507,7 @@ func (u *unit) settleNames() {
 			u.bound[name] = 1
 		}
 	}
-	u.names, u.objects = map[string]span{}, map[string]object{}
+	u.names, u.objects, u.literals = map[string]span{}, map[string]object{}, map[string]span{}
 	f := u.f
 	for name, n := range u.bound {
 		s, ok := t.value[name]
@@ -482,6 +518,7 @@ func (u *unit) settleNames() {
 			if o := objectAt(f, s.lo, 0); o != nil {
 				u.objects[name] = o
 			}
+			u.literals[name] = s
 			continue
 		}
 		u.names[name] = s
@@ -705,9 +742,24 @@ func objectAt(f *file, i, depth int) object {
 	o := object{}
 	for j := i + 1; j < end; {
 		t := f.ts[j]
+		switch {
+		case t.p("[") && f.at(j+1).k == kStr && f.at(j+2).p("]") && f.at(j+3).p(":"):
+			// ["b"]: v is b: v; read below as if written so
+			delete(o, f.at(j+1).v)
+			if v := f.at(j + 4); v.k == kStr && exprEnd2(f, j+4, end) == j+5 {
+				o[f.at(j+1).v] = v.v
+			}
+			j = exprEnd2(f, j+4, end) + 1
+			continue
+		case t.p("["):
+			clear(o) // a key worked out at run time may be any member
+		case (t.id("get") || t.id("set")) && (f.at(j+1).k == kID || f.at(j+1).k == kStr) && f.at(j+2).p("("):
+			delete(o, f.at(j+1).v) // an accessor: what the member holds is not read
+		}
 		if (t.k == kID || t.k == kStr || t.k == kNum) && f.at(j+1).p(":") {
 			v := f.at(j + 2)
 			stop := exprEnd2(f, j+2, end)
+			delete(o, t.v) // the last member of a name is the one
 			switch {
 			case v.k == kStr && stop == j+3:
 				o[t.v] = v.v

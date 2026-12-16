@@ -381,10 +381,13 @@ func getter(f *file, m int) (string, bool) {
 // class describes a class: its body, the fields its instances get through
 // this.X, the name it is bound to, and the class it extends.
 type class struct {
-	lo, hi int
-	fields map[string]span
-	name   string
-	super  string
+	lo, hi  int
+	fields  map[string]span
+	written map[string]bool // every name this.X, or an alias of this, writes: a field written twice is in written, not fields
+	opaque  bool            // Object.assign(this, x) of anything but a parameter: any field may be anything
+	assigns []int           // Object.assign(this, p) of a parameter p: where p is, so that an instance's argument can override fields
+	name    string
+	super   string
 }
 
 // classesOf finds a file's classes and the fields each binds once: a
@@ -409,6 +412,8 @@ func classesOf(f *file) []class {
 func fieldsOf(f *file, classes []class) {
 	counts := make([]map[string]int, len(classes))
 	given := make([]map[string]span, len(classes))
+	opaque := make([]bool, len(classes))
+	assigns := make([][]int, len(classes))
 	var stack []int
 	next := 0
 	for i := range f.ts {
@@ -425,11 +430,22 @@ func fieldsOf(f *file, classes []class) {
 		}
 		c := stack[len(stack)-1]
 		fieldAt(f, i, classes[c].lo, classes[c].hi, counts[c], given[c])
+		if f.at(i).id("Object") && f.at(i+1).p(".") && f.at(i+2).id("assign") && f.at(i+3).p("(") && f.at(i+4).id("this") && f.at(i+5).p(",") {
+			// Object.assign(this, x): a name, which a constructor's
+			// parameter may be, overrides what an instance's argument says;
+			// anything else, any member
+			if f.at(i+6).k == kID && f.at(i+7).p(")") {
+				assigns[c] = append(assigns[c], i+6)
+			} else {
+				opaque[c] = true
+			}
+		}
 	}
 	for k := range classes {
-		classes[k].fields = map[string]span{}
+		classes[k].fields, classes[k].written, classes[k].opaque, classes[k].assigns = map[string]span{}, map[string]bool{}, opaque[k], assigns[k]
 		for name, n := range counts[k] {
-			if s, ok := given[k][name]; n == 1 && ok {
+			classes[k].written[name] = true
+			if s, ok := given[k][name]; n == 1 && ok && !opaque[k] {
 				classes[k].fields[name] = s
 			}
 		}
@@ -450,12 +466,18 @@ func fieldAt(f *file, i, lo, hi int, count map[string]int, given map[string]span
 			if next.v == "=" {
 				given[t.v] = span{i + 2, exprEnd2(f, i+2, hi)}
 			}
-		case atStart && next.p(";"):
-			count[t.v]++ // a field declared without a value
 		}
+		// a field declared without a value (name;) is undefined until the
+		// constructor or a method sets it, as compilers declare every typed
+		// field: no write of its own
 	}
 	if t.id("this") && f.at(i+1).p(".") && f.at(i+2).k == kID {
 		next := f.at(i + 3)
+		if deepWrite(f, i+3) {
+			// this.http.defaults.baseURL = x, this.http.interceptors...: the
+			// field's object is changed, which is a write of its own
+			count[f.at(i+2).v] += 2
+		}
 		if next.k == kP && (assigns[next.v] || next.v == "++" || next.v == "--") {
 			name := f.at(i + 2).v
 			count[name]++
@@ -464,6 +486,65 @@ func fieldAt(f *file, i, lo, hi int, count map[string]int, given map[string]span
 			}
 		}
 	}
+}
+
+// deepWrite reports whether a member reached at j - this.X at j-2 - is
+// reached further and changed there, or its interceptors used: X.Y = v,
+// X.Y.Z..., X[k] = v. A method called on it (X.get(...)) changes nothing.
+func deepWrite(f *file, j int) bool {
+	switch t := f.at(j); {
+	case t.p("["):
+		e := f.closing(j)
+		next := f.at(e + 1)
+		return next.k == kP && (assigns[next.v] || next.v == "++" || next.v == "--")
+	case (t.p(".") || t.p("?.")) && f.at(j+1).k == kID:
+		after := f.at(j + 2)
+		return after.k == kP && (assigns[after.v] || after.v == "++" || after.v == "--" || after.v == "." || after.v == "?." || after.v == "[")
+	}
+	return false
+}
+
+// aliasWrites takes back the fields a class writes through an alias of
+// this as well (var _this = this; ... _this.base = cfg.url), and every
+// field of a class that assigns into an alias with Object.assign: a field
+// written again elsewhere is not what its constructor gave it. It runs
+// once a file's scopes are settled, which aliases need.
+func aliasWrites(f *file) {
+	for i := range f.ts {
+		if !thisAlias(f, i) || f.at(i-1).p(".") {
+			continue
+		}
+		c := f.top.classAt(i)
+		if c == nil {
+			continue
+		}
+		if f.at(i-1).p("(") && f.at(i-2).id("assign") && f.at(i-3).p(".") && f.at(i-4).id("Object") && f.at(i+1).p(",") {
+			c.opaque, c.fields = true, map[string]span{}
+			continue
+		}
+		if f.at(i+1).p(".") && f.at(i+2).k == kID {
+			if next := f.at(i + 3); next.k == kP && (assigns[next.v] || next.v == "++" || next.v == "--") {
+				c.written[f.at(i+2).v] = true
+				delete(c.fields, f.at(i+2).v)
+			}
+		}
+	}
+}
+
+// thisAlias reports whether the name at i stands for this: bound once, to
+// this itself, as compilers write var _this = this for the callbacks of a
+// method. A write through it is a write to the instance.
+func thisAlias(f *file, i int) bool {
+	t := f.at(i)
+	if t.k != kID || t.id("this") {
+		return false
+	}
+	o := f.unitAt(i).owner(t.v)
+	if o == nil || o.bound[t.v] != 1 {
+		return false
+	}
+	sp, ok := o.names[t.v]
+	return ok && sp.hi == sp.lo+1 && f.at(sp.lo).id("this")
 }
 
 // classNames reads the head of a class whose body opens at open:

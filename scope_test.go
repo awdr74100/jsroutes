@@ -16,6 +16,16 @@ func TestResolve_Destructuring(t *testing.T) {
 		want    []string
 	}{
 		{
+			"a parameter's pattern with a default binds the function's own names",
+			[]string{"a.js: var n=(a,...t)=>[a,...t].join(`/`);var r=`/api/labels`;class C{find(t){return axios.get(n(r,t))}retrieve({signal:n,...i}={}){return axios.get(r,{signal:n})}};const g=({signal:n}={})=>1;function h({signal:n,...i}={}){}"},
+			[]string{"GET /api/labels", "GET /api/labels/{x}"},
+		},
+		{
+			"a pattern assigned in a block is a write",
+			[]string{"a.js: var n=\"/api\";if(x){({n}={n:\"/other\"})}fetch(n+\"/users/list\")"},
+			nil,
+		},
+		{
 			"a member destructured",
 			[]string{"a.js: var Yu={remoteApiHost:\"https://api.example.io\"};var S=class{constructor(t){this.http=t}get(t){let{remoteApiHost:e}=Yu;return this.http.get(`${e}/api/articles/${t}`)}};"},
 			[]string{"GET https://api.example.io/api/articles/{x}"},
