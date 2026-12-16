@@ -168,7 +168,11 @@ func TestPage_ChunkFlood(t *testing.T) {
 	start := time.Now()
 	fetchPage(t, o, srv.URL+"/")
 	runtime.ReadMemStats(&m1)
-	if d, mb := time.Since(start), (m1.TotalAlloc-m0.TotalAlloc)>>20; d > 5*time.Second || mb > 2000 {
+	limit := 5 * time.Second
+	if raceOn {
+		limit = time.Minute
+	}
+	if d, mb := time.Since(start), (m1.TotalAlloc-m0.TotalAlloc)>>20; d > limit || mb > 2000 {
 		t.Errorf("%d scripts: %v, %d MB", n, d, mb)
 	}
 }
