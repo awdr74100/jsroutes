@@ -26,8 +26,10 @@ checksum:
 
 # The release notes are the changelog's section for the tag, written by
 # git-cliff in release.yml and handed over with --release-notes.
+# The notes are git-cliff's, given with --release-notes; this only stands
+# in when none are given.
 changelog:
-  disable: true
+  use: git
 
 # A draft until release.yml has attested the artifacts.
 release:
