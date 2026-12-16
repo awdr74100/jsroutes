@@ -106,8 +106,9 @@ type resolver struct {
 type memoKey struct {
 	u    *unit
 	name string
-	at   int   // a class's start, for this.X
-	f    *file // a class's file, for this.X
+	at   int    // a class's start, for this.X
+	f    *file  // a class's file, for this.X
+	env  *scope // the call being read, for a name of a function read per call
 }
 
 // operand reads the operand at i and returns where it ends. A string's
@@ -424,10 +425,14 @@ func (r *resolver) given(u *unit, names []string) ([]string, bool) {
 // In a script or module the result is cached; in a function, names take
 // their values from each call.
 func (r *resolver) named(u *unit, head string, s span, depth int) []string {
-	if u.perCall() {
-		return r.expression(u, u.f, s.lo, s.hi, -1, depth+1)
-	}
 	key := memoKey{u: u, name: head}
+	if u.perCall() {
+		// a function's name takes its value from the call being read, whose
+		// parameters do not change while it is read: it is worked out once
+		// per call. Read again at each use, a name used n times in the next
+		// name's value, and so on down, cost n to the power of the depth.
+		key.env = r.env
+	}
 	return r.once(key, func() []string { return r.expression(u, u.f, s.lo, s.hi, -1, depth+1) })
 }
 

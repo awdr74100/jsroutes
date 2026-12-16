@@ -30,10 +30,44 @@ func TestResolve_Linear(t *testing.T) {
 		}
 		return b.String() + calls
 	}
+	// nested names: each a value made of the one before, used reps times,
+	// in a function read per call - once with an unknown base, once through
+	// a wrapper that fills it for two calls
+	nested := func(depth, reps int, each func(prev string) string, filled bool) string {
+		var b strings.Builder
+		b.WriteString(`const B="/api";`)
+		if filled {
+			b.WriteString(`function q(a,x){const v0=x;`)
+		} else {
+			b.WriteString(`function q(a){const v0=h();`)
+		}
+		for i := 1; i <= depth; i++ {
+			prev := fmt.Sprintf("v%d", i-1)
+			parts := make([]string, reps)
+			for k := range parts {
+				parts[k] = each(prev)
+			}
+			fmt.Fprintf(&b, "const v%d=%s;", i, strings.Join(parts, "+\"/\"+"))
+		}
+		fmt.Fprintf(&b, "return fetch(B+a+v%d)}", depth)
+		if filled {
+			b.WriteString(`function w(p){return q(p,h())}w("/users/list");w("/tags/list");`)
+		} else {
+			b.WriteString(`q("/users/list");`)
+		}
+		return b.String()
+	}
 	for _, c := range []struct {
 		name, src string
 		mb        uint64 // allocation limit in MB, where allocation is the cost
 	}{
+		// a name of a function read per call was read again at each use: a
+		// name used ten times in the next, thirty-two deep, is 10^32 reads
+		{"names in templates used again and again", nested(32, 10, func(p string) string { return "`${" + p + "}`" }, false), 0},
+		{"names joined used again and again", nested(32, 10, func(p string) string { return p }, false), 0},
+		{"names in choices used again and again", nested(32, 10, func(p string) string { return "(c?" + p + ":" + p + ")" }, false), 0},
+		{"names used again and again through a wrapper", nested(32, 10, func(p string) string { return "`${" + p + "}`" }, true), 0},
+		{"names in objects and calls used again and again", nested(32, 10, func(p string) string { return "String(({k:" + p + "}).k)" }, true), 0},
 		{"nested functions", rep("function f(a){", 20000) + rep("}", 20000), 0},
 		// a value inside what a filled request sends - a branch of a choice
 		// in a name its address reads - reading names that each read the
