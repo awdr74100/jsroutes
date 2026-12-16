@@ -109,6 +109,11 @@ type resolver struct {
 	agreed         map[fieldKey]agreed                  // the client each injected field holds: see agreedClient
 	handed         map[classKey]map[string]bool         // fields each class hands on: see handsOn
 	uses           map[*file]map[binding][]int32        // where each name is used, by file: see usesOf
+	handing        map[binding]bool                     // parameters handedIn is reading
+	risky          map[binding][]int32                  // uses that could change options' base: see riskyUses
+	globals        map[string]bool                      // names some script uses unbound: see globalUse
+	extends        map[string][]fileClass               // classes by the name they extend: see subclasses
+	paths          map[string]bool                      // member paths the scripts assign to: see memberWritten
 	changedNames   map[*file]map[boundName]bool         // names whose object something changes from outside: see changed
 	replaced       map[*file]map[methodKey]bool         // methods a file replaces: C.prototype.m = ..., this.m = ... in C
 	es5            map[*file]map[string]map[string]span // the fields of each constructor function, by file

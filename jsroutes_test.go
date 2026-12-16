@@ -391,7 +391,8 @@ func TestResolve_Fragments(t *testing.T) {
 		{[]string{"a.js: const B=\"/api/v2\";const h=axios.create({baseURL:B});const d=id=>h.delete(`/users/${id}`);d(7)"}, []string{"/api/v2", "/users/{x}"}},
 		// a path whose items a route addresses - /books of /books/{x} - is a
 		// collection an API serves too, not a fragment; a base is
-		{[]string{"a.js: const L=\"/api/v1/books\",F=\"/api/v1/fonts\";fetch(`${L}/${id}`);fetch(`${L}/list`);fetch(`${F}/families`)"}, []string{"/api/v1/fonts", "{x}/families", "{x}/list", "{x}/{x}"}},
+		{[]string{"a.js: const L=\"/api/v1/books\",F=\"/api/v1/fonts\";fetch(`${L}/${id}`);fetch(`${L}/${id}/file`);fetch(`${F}/families`)"}, []string{"/api/v1/fonts", "{x}/families", "{x}/{x}", "{x}/{x}/file"}},
+		{[]string{"a.js: const B=\"/api/v1\";const req=(p,o)=>fetch(`${B}/${p}`,o);req(x);req(y,{method:\"POST\"});fetch(B+\"/\"+a+\"/\"+b)"}, []string{"/", "/api/v1", "{x}/{x}"}},
 		// the pieces of an argument that filled a function's routes, and of
 		// a value sent with unknown parts, are no routes of their own
 		{[]string{"a.js: const w=(u,p)=>{p=p||{};return fetch(u,p)};const h=e=>{w('/comments/'+e.id+'/delete',{method:'post'})};document.addEventListener('click',h);w('/comments/'+c+'/reply')"}, []string{"/comments/", "/delete", "/reply"}},
@@ -455,6 +456,10 @@ func FuzzResolve(f *testing.F) {
 		`const b="/api";fetch(b+"/x")`, "class S{b=`/a`;g(i){return this.h.get(`${this.b}/${i}`)}}",
 		`import{a as b}from"./x.js";export{c as d}`, `x({1:(e,t,n)=>{n.d(t,{A:()=>r});var r="/q"}})`,
 		`function lf(a,b){return a+b}function lh(e){return e.k?lf(lh(e.o),lh(e.i)):e}fetch("/api/x"+lh(q))`,
+		// functions that hand themselves, or each other, on with a client
+		`class S{constructor(h){this.h=h}l(){return this.h.get("/a/b")}}function A(p){reg(B,p);return new S(p)}function B(q){reg(A,q);return new S(q)}`,
+		`class S{constructor(h){this.h=h}l(){return this.h.get("/a/b")}}function poll(h){new S(h).l();setTimeout(poll,5,h)}`,
+		`class S{constructor(h){this.h=h}l(){return this.h.get("/a/b")}}const p={install(a,h){a.use(p,h);a.s=new S(h)}}`,
 	} {
 		f.Add(s)
 	}

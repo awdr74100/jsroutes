@@ -1140,11 +1140,12 @@ func (sc *scan) result() Result {
 	return res
 }
 
-// collections returns the paths that routes address an item of - each
-// path a route continues with a part the call fills, /books of
-// /books/{x}. An API serves the collection at that path too, so a path
-// written whole that went only into such routes is still a path of its
-// own, not a fragment: /books, unlike the /api in front of /api/users.
+// collections returns the paths that routes address an item of: a path
+// a route continues with a part the call fills and then a part of its own
+// - /books of /books/{x}/file. An API serves the collection at that path
+// too, so a path written whole that went only into such routes is still a
+// path of its own, not a fragment: /books, unlike the /api of a helper's
+// `${base}/${path}`, whose filled part is the rest of any path.
 func collections(routes []Route) map[string]bool {
 	out := map[string]bool{}
 	for _, rt := range routes {
@@ -1153,12 +1154,12 @@ func collections(routes []Route) map[string]bool {
 			p = m[2]
 		}
 		for k := 0; ; {
-			i := strings.Index(p[k:], "/{x}")
+			i := strings.Index(p[k:], "/{x}/")
 			if i < 0 {
 				break
 			}
 			i += k
-			if end := i + len("/{x}"); i > 0 && (end == len(p) || p[end] == '/') {
+			if rest := p[i+len("/{x}/"):]; i > 0 && rest != "" && !strings.HasPrefix(rest, "{x}") {
 				out[p[:i]] = true
 			}
 			k = i + 1

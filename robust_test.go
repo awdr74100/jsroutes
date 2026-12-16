@@ -157,6 +157,10 @@ func TestResolve_Linear(t *testing.T) {
 		// a call nested in a call's argument, again and again: each level
 		// reads its argument's operators, stepping over the brackets inside
 		{"calls nested in their arguments", `function f(a){return "/p"+a}fetch(` + rep("f(", 40000) + `"/x"` + rep(")", 40000) + ")", 0},
+		// one options object read many times and made into many clients:
+		// what could change its base is read once for the binding
+		{"options made into many clients", `const o={baseURL:"/api/v1",timeout:1};` + rep(`log(o.timeout);`, 8000) +
+			seq(8000, func(i int) string { return fmt.Sprintf(`const c%d=axios.create(o);c%d.get("/u%d/list");`, i, i, i) }), 0},
 		// 40000 took 0.65 s here and over 1.5 s on a busy CI runner; at
 		// 20000 a linear read has room to spare, and one that grows with the
 		// square of the chain still takes minutes
@@ -246,6 +250,29 @@ func TestResolve_SelfCallsEnd(t *testing.T) {
 		got, _ := run(t, "a.js: "+c.src)
 		if !slices.Equal(got, c.want) {
 			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// TestResolve_HandedOnCycles reads functions that hand themselves, or each
+// other in a ring, on beside the client they are given - registered,
+// scheduled, or a plugin installing itself - and finishes, printing no
+// route without the base the client may have. A ring of these overflowed
+// the stack, which ends the process.
+func TestResolve_HandedOnCycles(t *testing.T) {
+	shapes := []string{"reg(%s,p)", "setTimeout(%s,5,p)", "on(\"x\",%s,p)", "reg(%s,{http:p})", "app.use({install:%s},p)"}
+	for _, shape := range shapes {
+		for n := 1; n <= 4; n++ {
+			for step := range n {
+				var b strings.Builder
+				b.WriteString(`class S{constructor(h){this.h=h}list(){return this.h.get("/items/all")}}`)
+				for i := range n {
+					fmt.Fprintf(&b, "function f%d(p){%s;return new S(p)}", i, fmt.Sprintf(shape, fmt.Sprintf("f%d", (i+step)%n)))
+				}
+				if got, _ := run(t, "a.js: "+b.String()); got != nil {
+					t.Errorf("%s: got %q", b.String(), got)
+				}
+			}
 		}
 	}
 }

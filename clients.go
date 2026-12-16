@@ -379,10 +379,11 @@ func (r *resolver) agreedClient(cf *file, c *class, field string, i int) ([]stri
 	if a, ok := r.agreed[key]; ok {
 		return a.base, a.ok
 	}
-	base, ok := r.agreeOn(cf, c, field, i)
 	if r.agreed == nil {
 		r.agreed = map[fieldKey]agreed{}
 	}
+	r.agreed[key] = agreed{nil, false} // asked again while it is read: unknown
+	base, ok := r.agreeOn(cf, c, field, i)
 	r.agreed[key] = agreed{base, ok}
 	return base, ok
 }
@@ -397,7 +398,7 @@ func (r *resolver) agreeOn(cf *file, c *class, field string, i int) (base []stri
 	if k < 0 || cf.unitAt(i).owner(param) != ctor {
 		return nil, true
 	}
-	if r.handsOn(cf, c, field) || r.paramHandedOn(ctor, param) {
+	if r.handsOn(cf, c, field) || r.paramHandedOn(ctor, param, field) {
 		return nil, false
 	}
 	first := true
@@ -442,50 +443,180 @@ func reachesBase(path []string) bool {
 	return false
 }
 
-// handsOn reports whether the class's code hands this.field, or a part of
-// it that holds its base, to code the reader does not follow - passed to a
-// call, bound to a name, returned, put in an array or an object:
-// configure(this.http.defaults) could change the base. A method called on
-// it, a header written, a string read from it hand nothing on. Every field
-// of a class is read in one pass over its body.
+// handsOn reports whether the code of the class, or of a class that
+// extends it, could change the base of the client in this.field: hands
+// it, or a part of it that holds its base, to code the reader does not
+// follow - passed to a call, bound to a name, returned, put in an array or
+// an object - or changes it (riskyClientUse); or hands on the instance
+// itself - configure(this), self = this - or reads a field by a name it
+// cannot read, which reach every field. A method called on the client,
+// a header written, a string read from it change no base. Every field of
+// a class is read in one pass over its body and its subclasses'.
 func (r *resolver) handsOn(f *file, c *class, field string) bool {
+	if m := r.ownUses(f, c); m[field] || m[""] {
+		return true
+	}
+	for _, s := range r.subclasses(f, c, 0) {
+		if m := r.ownUses(s.f, s.c); m[field] || m[""] {
+			return true
+		}
+	}
+	return false
+}
+
+// ownUses is what thisUses marks for the body of one class, read once.
+func (r *resolver) ownUses(f *file, c *class) map[string]bool {
 	key := classKey{f, c.lo}
 	m, ok := r.handed[key]
 	if !ok {
 		m = map[string]bool{}
-		for j := c.lo; j < c.hi; j++ {
-			if !f.ts[j].id("this") || !f.at(j+1).p(".") || f.at(j+2).k != kID {
-				continue
-			}
-			path, known, end := memberPathAt(f, j)
-			if len(path) > 0 && (!known || reachesBase(path[1:])) && handedOnAt(f, j, end) {
-				m[path[0]] = true
-			}
-		}
+		r.thisUses(f, c.lo, c.hi, m)
 		if r.handed == nil {
 			r.handed = map[classKey]map[string]bool{}
 		}
 		r.handed[key] = m
 	}
-	return m[field]
+	return m
 }
 
-// paramHandedOn reports whether the constructor hands its parameter, the
-// client a field is given, or a part of it that holds its base, to code
-// the reader does not follow - configure(h.defaults) - other than to the
-// field itself.
-func (r *resolver) paramHandedOn(ctor *unit, param string) bool {
+// thisUses marks in m the fields the code from lo to hi could change the
+// base of, as handsOn counts them; "" for every field.
+func (r *resolver) thisUses(f *file, lo, hi int, m map[string]bool) {
+	for j := lo; j < hi; j++ {
+		if !f.ts[j].id("this") {
+			continue
+		}
+		path, known, end := memberPathAt(f, j)
+		switch {
+		case len(path) == 0:
+			if f.at(j-1).p("(") && f.at(j+1).p(",") && f.at(j+2).k == kStr && f.at(j+3).p(",") && f.at(j+4).id("void") {
+				continue // f(this, "name", void 0): a field declared, as compilers write it
+			}
+			if r.aliasOfThis(f, j, m) {
+				continue
+			}
+			if handedOnAt(f, j, end) {
+				m[""] = true
+			}
+		case !known:
+			m[""] = true
+		default:
+			if riskyClientUse(f, j, j+2, path[1:], end) {
+				m[path[0]] = true
+			}
+		}
+	}
+}
+
+// aliasOfThis reads this at j bound to a name - self = this - as an
+// alias: each use of the name is read as this, and marks m as thisUses
+// does. It reports false where this is not bound to a name once.
+func (r *resolver) aliasOfThis(f *file, j int, m map[string]bool) bool {
+	if !f.at(j-1).p("=") || f.at(j-2).k != kID || !f.at(j+1).p(";") && !f.at(j+1).p(",") {
+		return false
+	}
+	name := f.at(j - 2).v
+	o := f.unitAt(j - 2).owner(name)
+	if o == nil || o.bound[name] != 1 {
+		return false
+	}
+	for _, k := range r.usesOf(o, name) {
+		if int(k) != j-2 {
+			r.thisUse(f, int(k), m)
+		}
+	}
+	return true
+}
+
+// thisUse marks what a use of an alias of this at j reaches, as thisUses.
+func (r *resolver) thisUse(f *file, j int, m map[string]bool) {
+	path, known, end := memberPathAt(f, j)
+	switch {
+	case len(path) == 0:
+		if handedOnAt(f, j, end) || f.at(end).p("(") {
+			m[""] = true
+		}
+	case !known:
+		m[""] = true
+	default:
+		if riskyClientUse(f, j, j+2, path[1:], end) {
+			m[path[0]] = true
+		}
+	}
+}
+
+// riskyClientUse reports whether a use of a client that starts at start,
+// names the client at at, reaches path of it and ends at end could give
+// it another base: the client, its defaults or its request interceptors
+// handed on, a member of it written other than a header, or a method of
+// what holds its base called - but a request interceptor that leaves the
+// address alone (interceptorWrites). The client's own methods, and a
+// string read from it, change none.
+func riskyClientUse(f *file, start, at int, path []string, end int) bool {
+	next := f.at(end)
+	headers := len(path) >= 2 && path[0] == "defaults" && path[1] == "headers"
+	switch {
+	case next.p("("):
+		if len(path) >= 1 && path[0] == "interceptors" {
+			return interceptorWrites(f, at+2)
+		}
+		return len(path) > 1 && reachesBase(path[:len(path)-1]) && !headers
+	case next.k == kP && (assigns[next.v] || next.v == "++" || next.v == "--") || next.id("of") || next.id("in") || f.at(start-1).id("delete"):
+		return len(path) > 0 && !headers
+	}
+	return reachesBase(path) && handedOnAt(f, start, end)
+}
+
+// subclasses returns the classes, in any of the scripts, that extend the
+// class c of f - their super named, and that name read where they are,
+// is c - and those that extend them, as deep as maxSupers.
+func (r *resolver) subclasses(f *file, c *class, depth int) []fileClass {
+	if c.name == "" || depth >= maxSupers {
+		return nil
+	}
+	if r.extends == nil {
+		r.extends = map[string][]fileClass{}
+		for _, g := range r.files {
+			for k := range g.cls {
+				if s := g.cls[k].super; s != "" {
+					r.extends[s] = append(r.extends[s], fileClass{g, &g.cls[k]})
+				}
+			}
+		}
+	}
+	var out []fileClass
+	for _, s := range r.extends[c.name] {
+		if sf, sc := r.classByName(s.f, s.f.unitAt(s.c.lo-1), s.c.super); sf == f && sc != nil && sc.lo == c.lo {
+			out = append(out, s)
+			out = append(out, r.subclasses(s.f, s.c, depth+1)...)
+		}
+	}
+	return out
+}
+
+// fileClass is a class and the file it is in.
+type fileClass struct {
+	f *file
+	c *class
+}
+
+// paramHandedOn reports whether the constructor could change the base of
+// its parameter, the client the field is given, before or after giving
+// it: hands it, or a part of it that holds its base, to code the reader
+// does not follow, gives it to another field, or changes it
+// (riskyClientUse).
+func (r *resolver) paramHandedOn(ctor *unit, param, field string) bool {
 	f := ctor.f
 	for _, j32 := range r.usesOf(ctor, param) {
 		j := int(j32)
 		if j < ctor.def.lo || definedHere(f, j, false) {
 			continue // the parameter itself
 		}
-		if f.at(j-1).p("=") && f.at(j-2).k == kID && f.at(j-3).p(".") && f.at(j-4).id("this") {
-			continue // this.X = param: the field
+		if f.at(j-1).p("=") && f.at(j-2).id(field) && f.at(j-3).p(".") && f.at(j-4).id("this") && f.at(j-4).k == kID {
+			continue // this.field = param
 		}
 		path, known, end := memberPathAt(f, j)
-		if (!known || reachesBase(path)) && handedOnAt(f, j, end) {
+		if !known || len(path) == 0 && handedOnAt(f, j, end) || len(path) > 0 && riskyClientUse(f, j, j, path, end) {
 			return true
 		}
 	}
@@ -526,8 +657,8 @@ func handedOnAt(f *file, i, end int) bool {
 // values that hold no client of theirs - aliased (make = setup), mapped
 // over ([api].map(setup)), or handed to the framework with a client
 // (app.use(plugin, api)): the client could be the one the scripts show.
-func (r *resolver) handedIn(f *file, a span) bool {
-	if a.hi != a.lo+1 || f.at(a.lo).k != kID {
+func (r *resolver) handedIn(f *file, a span, depth int) bool {
+	if a.hi != a.lo+1 || f.at(a.lo).k != kID || depth > maxDepth {
 		return false
 	}
 	name := f.at(a.lo).v
@@ -535,6 +666,17 @@ func (r *resolver) handedIn(f *file, a span) bool {
 	if o == nil || !o.fn || !slices.Contains(o.def.bound(), name) {
 		return false
 	}
+	key := binding{o, name}
+	if r.handing[key] {
+		// asked again while it is read - a function that hands itself on
+		// with the client, poll(http){setTimeout(poll, t, http)}: unknown
+		return false
+	}
+	if r.handing == nil {
+		r.handing = map[binding]bool{}
+	}
+	r.handing[key] = true
+	defer delete(r.handing, key)
 	fn, at, ok := definedName(f, o.def.at)
 	if !ok || r.callsOf(fn) != 0 {
 		return false
@@ -543,9 +685,9 @@ func (r *resolver) handedIn(f *file, a span) bool {
 	if !ok {
 		return false
 	}
-	key := paramKey(o, name)
+	pk := paramKey(o, name)
 	for _, s := range sites {
-		if !r.handedAlone(f, s, key) {
+		if !r.handedAlone(f, s, pk, depth) {
 			return false
 		}
 	}
@@ -631,11 +773,13 @@ func (r *resolver) otherUses(f *file, i int) ([]span, bool) {
 // handedAlone reports whether the value at s is an argument of a call
 // whose other arguments hand the function no client of the scripts' own:
 // a value the scripts bind, or make, that is a client with a base or one
-// the reader cannot read. A member of something - the framework's own
-// object, app.config.http - is what a framework holds, and as with a class
-// the scripts never make, no client the scripts show. For a parameter
-// taken from an object by key, only that key's values count.
-func (r *resolver) handedAlone(f *file, s span, key string) bool {
+// the reader cannot read. A member of something the scripts never write -
+// the framework's own object, Vue.prototype.$http - is what a framework
+// holds, and as with a class the scripts never make, no client the scripts
+// show. A function stored in a container the scripts made - list.push(fn) -
+// is called by the scripts with what they choose. For a parameter taken
+// from an object by key, only that key's values count.
+func (r *resolver) handedAlone(f *file, s span, key string, depth int) bool {
 	open := int(f.encl[s.lo])
 	before, after := f.at(s.lo-1), f.at(s.hi)
 	if open <= 0 || !f.ts[open].p("(") || !before.p("(") && !before.p(",") || !after.p(")") && !after.p(",") {
@@ -653,10 +797,13 @@ func (r *resolver) handedAlone(f *file, s span, key string) bool {
 		}
 		k -= 2
 	}
+	if k < open-1 && r.madeHere(f, k) {
+		return false
+	}
 	shut := f.closing(open)
 	for j := open + 1; j < shut; {
 		stop := exprEnd2(f, j, shut)
-		if j != s.lo && !r.noClient(f, span{j, stop}, key) {
+		if j != s.lo && !r.noClient(f, span{j, stop}, key, depth+1) {
 			return false
 		}
 		j = stop + 1
@@ -664,34 +811,52 @@ func (r *resolver) handedAlone(f *file, s span, key string) bool {
 	return true
 }
 
+// madeHere reports whether the name at i is bound to an array or object
+// literal the scripts made.
+func (r *resolver) madeHere(f *file, i int) bool {
+	name := f.at(i).v
+	o := f.unitAt(i).owner(name)
+	if o == nil {
+		return false
+	}
+	sp, ok := o.names[name]
+	return ok && (f.at(sp.lo).p("[") || f.at(sp.lo).p("{"))
+}
+
 // noClient reports whether an argument hands a function no client of the
 // scripts' own, as handedAlone counts them; for a key, an object literal's
-// values under it.
-func (r *resolver) noClient(f *file, a span, key string) bool {
-	if key != "" && f.at(a.lo).p("{") && f.closing(a.lo) == a.hi-1 {
+// values under it, and every value of one taken whole.
+func (r *resolver) noClient(f *file, a span, key string, depth int) bool {
+	if depth > maxDepth {
+		return false
+	}
+	if f.at(a.lo).p("{") && f.closing(a.lo) == a.hi-1 {
 		for _, v := range objectValues(f, a.lo, key) {
-			if !r.noClient(f, v, "") {
+			if !r.noClient(f, v, "", depth+1) {
 				return false
 			}
 		}
 		return true
 	}
 	if a.hi > a.lo+1 && memberRead(f, a) {
-		return true // a member of something
+		// a member of something - a framework, Vue.prototype.$http: the
+		// framework's, unless the scripts give that member a value, or read
+		// it from a client of theirs. A member of the global object,
+		// window.api, is a global any script may set.
+		if root := f.at(a.lo); globalObject[root.v] && f.unitAt(a.lo).owner(root.v) == nil || r.assignedPath(f, a) {
+			return false
+		}
+		base, known := r.clientOf(f, span{a.lo, a.lo + 1}, nil, nil, depth+1)
+		return !known || base == nil
 	}
-	base, known := r.clientOf(f, a, nil, nil, 0)
+	base, known := r.clientOf(f, a, nil, nil, depth+1)
 	if known {
 		return base == nil
 	}
-	// not a client the reader reads: a literal, or a value that is no
-	// client, is none - any name or call is unknown, so could be one
-	switch t := f.at(a.lo); {
-	case a.hi == a.lo+1 && (t.k == kStr || t.k == kNum || t.k == kTpl):
-		return true
-	case t.p("{") && f.closing(a.lo) == a.hi-1:
-		return key == "" // options of the framework's own, the client not among them by key
-	}
-	return false
+	// not a client the reader reads: a literal is none - any name or call
+	// is unknown, so could be one
+	t := f.at(a.lo)
+	return a.hi == a.lo+1 && (t.k == kStr || t.k == kNum || t.k == kTpl)
 }
 
 // memberRead reports whether the span is a member path a.b.c, read and not
@@ -707,20 +872,62 @@ func memberRead(f *file, a span) bool {
 	return j == a.hi
 }
 
+// assignedPath reports whether the scripts assign to the member path at
+// a, written the same way anywhere: window.api = api, App.api = api. Every
+// such write in the scripts is found in one pass, the first time it is
+// asked.
+func (r *resolver) assignedPath(f *file, a span) bool {
+	if r.paths == nil {
+		r.paths = map[string]bool{}
+		for _, g := range r.files {
+			for j, t := range g.ts {
+				if (t.k != kID && !t.id("this")) || g.at(j-1).p(".") || g.at(j-1).p("?.") || !g.at(j+1).p(".") {
+					continue
+				}
+				e := j + 1
+				for (g.at(e).p(".") || g.at(e).p("?.")) && g.at(e+1).k == kID {
+					e += 2
+				}
+				if after := g.at(e); after.k == kP && assigns[after.v] {
+					r.paths[pathText(g, j, e)] = true
+				}
+			}
+		}
+	}
+	return r.paths[pathText(f, a.lo, a.hi)]
+}
+
+// pathText is the member path from i to end, its optional chaining read as
+// plain.
+func pathText(f *file, i, end int) string {
+	var b strings.Builder
+	for j := i; j < end; j++ {
+		if t := f.at(j); t.k == kID {
+			b.WriteString(t.v)
+		} else {
+			b.WriteByte('.')
+		}
+	}
+	return b.String()
+}
+
 // objectValues returns the values the object literal at open gives key,
-// written key: value or as the shorthand key.
+// written key: value or as the shorthand key, and those it may give it: a
+// spread, a computed key; every value for no key.
 func objectValues(f *file, open int, key string) []span {
 	var out []span
 	end := f.closing(open)
 	for m := open + 1; m < end; {
 		stop := exprEnd2(f, m, end)
 		switch t := f.at(m); {
-		case (t.k == kID || t.k == kStr) && t.v == key && f.at(m+1).p(":"):
-			out = append(out, span{m + 2, stop})
-		case t.k == kID && t.v == key && stop == m+1:
-			out = append(out, span{m, m + 1})
 		case t.p("..."):
 			out = append(out, span{m + 1, stop}) // a spread may give it
+		case t.p("[") && f.at(f.closing(m)+1).p(":"):
+			out = append(out, span{f.closing(m) + 2, stop}) // a computed key may be it
+		case (t.k == kID || t.k == kStr || t.k == kNum) && f.at(m+1).p(":") && (key == "" || t.v == key):
+			out = append(out, span{m + 2, stop})
+		case t.k == kID && stop == m+1 && (key == "" || t.v == key):
+			out = append(out, span{m, m + 1})
 		}
 		m = stop + 1
 	}
@@ -736,7 +943,7 @@ func (r *resolver) usesOf(u *unit, name string) []int32 {
 	if !ok {
 		m = map[binding][]int32{}
 		for j, t := range f.ts {
-			if t.k != kID || notNames[t.v] || f.at(j-1).p(".") || f.at(j-1).p("?.") || f.at(j-1).id("as") || f.at(j+1).id("as") || inExportList(f, j) || paramBinding(f, j) {
+			if t.k != kID || notNames[t.v] || f.at(j-1).p(".") || f.at(j-1).p("?.") || f.at(j-1).id("as") || f.at(j+1).id("as") || inExportList(f, j) || keyAt(f, j) || paramBinding(f, j) {
 				continue
 			}
 			if o := f.unitAt(j).owner(t.v); o != nil {
@@ -759,28 +966,70 @@ func (r *resolver) usesOf(u *unit, name string) []int32 {
 // that writes or hands them on, they may hold another by then. Reading a
 // member, or writing one that is no base (o.fetch = f), changes no base.
 func (r *resolver) baseKept(u *unit, name string, i int) bool {
-	if u.importers[name] {
-		return false
+	key := binding{u, name}
+	risky, ok := r.risky[key]
+	if !ok {
+		risky = r.riskyUses(u, name)
+		if r.risky == nil {
+			r.risky = map[binding][]int32{}
+		}
+		r.risky[key] = risky
 	}
+	return len(risky) == 0 || len(risky) == 1 && int(risky[0]) == i
+}
+
+// riskyUses returns the uses of options bound in u that could give them
+// another base, as baseKept counts them, the call they are made into a
+// client by among them; all of them, a sign alone, where the name is
+// exported to a module that changes it, or is a global of a script that
+// another script names.
+func (r *resolver) riskyUses(u *unit, name string) []int32 {
 	f := u.f
+	if u.importers[name] || u.parent == nil && len(u.imports) == 0 && len(u.exports) == 0 && r.globalUse(name) {
+		return []int32{-1}
+	}
+	var out []int32
 	for _, j32 := range r.usesOf(u, name) {
 		j := int(j32)
-		if j == i || definedHere(f, j, true) || exportGetter(f, j) {
+		if definedHere(f, j, true) || exportGetter(f, j) {
 			continue
 		}
 		path, known, end := memberPathAt(f, j)
+		after := f.at(end)
 		switch {
 		case len(path) == 0:
-			if !readOnly(f.at(j-1), f.at(end)) {
-				return false
+			if !readOnly(f.at(j-1), after) {
+				out = append(out, j32)
 			}
-		case !known || f.at(end).p("("):
-			return false
-		case memberWritten(f, j) && baseKeys[path[0]]:
-			return false
+		case !known || after.p("("):
+			out = append(out, j32)
+		case (memberWritten(f, j) || after.id("of") || after.id("in")) && baseKeys[path[0]]:
+			// o.baseURL = x, for (o.baseURL of list)
+			out = append(out, j32)
 		}
 	}
-	return true
+	return out
+}
+
+// globalUse reports whether a script names the global name without
+// binding it: a script's top-level names are shared by every classic
+// script on the page, so another one can change what one binds. The
+// scripts are read once, for every name.
+func (r *resolver) globalUse(name string) bool {
+	if r.globals == nil {
+		r.globals = map[string]bool{}
+		for _, f := range r.files {
+			for j, t := range f.ts {
+				if t.k != kID || notNames[t.v] || f.at(j-1).p(".") || f.at(j-1).p("?.") || keyAt(f, j) {
+					continue
+				}
+				if f.unitAt(j).owner(t.v) == nil {
+					r.globals[t.v] = true
+				}
+			}
+		}
+	}
+	return r.globals[name]
 }
 
 // exportGetter reports whether the name at i is what a getter of a
@@ -818,12 +1067,33 @@ func paramBinding(f *file, i int) bool {
 			_, ok := ix.at[e]
 			return ok
 		}
-		if !f.ts[e].p("{") && !f.ts[e].p("[") {
+		// a pattern nests in a pattern; an array or object after = is a
+		// default's value, whose names are uses: (cfg = [o])
+		if before := f.at(e - 1); !f.ts[e].p("{") && !f.ts[e].p("[") || before.k != kP || !bindsBefore[before.v] {
 			return false
 		}
 	}
 	return false
 }
+
+// keyAt reports whether the name at i is a key of an object literal or a
+// pattern - {o: v}, {o() {...}} - or a method a class defines, which name
+// a member, not the binding of that name.
+func keyAt(f *file, i int) bool {
+	open := int(f.encl[i])
+	if open <= 0 || !f.ts[open].p("{") {
+		return false
+	}
+	prev, next := f.at(i-1), f.at(i+1)
+	if !prev.p("{") && !prev.p(",") && !prev.p(";") && !prev.p("}") {
+		return false
+	}
+	return next.p(":") || next.p("(") && f.at(f.closing(i+1)+1).p("{")
+}
+
+// globalObject names the global object, whose members are global
+// variables.
+var globalObject = map[string]bool{"window": true, "globalThis": true, "self": true, "global": true}
 
 // bindsBefore and bindsAfter are the punctuation around a name a
 // parameter list binds.

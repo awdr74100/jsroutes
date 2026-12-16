@@ -1322,7 +1322,7 @@ func (r *resolver) clientOf(f *file, sp span, in *instance, ctor *unit, depth in
 			}
 			return r.clientOf(in.f, a, nil, nil, depth+1)
 		}
-		if r.handedIn(f, sp) {
+		if r.handedIn(f, sp, depth) {
 			return nil, true // handed in by the framework: a client with no base the scripts show
 		}
 		return r.namedClient(f, sp.lo, name, depth)
