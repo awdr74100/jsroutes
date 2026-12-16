@@ -254,8 +254,10 @@ func TestDialer_Private(t *testing.T) {
 	for _, h := range []string{"127.0.0.1", "localhost", "0.0.0.0", "[::ffff:127.0.0.1]", "[::1]", "127.1"} {
 		// 127.1 resolves to loopback on some systems and to nothing on
 		// others: either way it is not reached
+		err := get(f.public, "http://"+h+port+"/a.js")
 		var dns *net.DNSError
-		if err := get(f.public, "http://"+h+port+"/a.js"); !Private(err) && !(h == "127.1" && errors.As(err, &dns) && dns.IsNotFound) {
+		unresolved := h == "127.1" && errors.As(err, &dns) && dns.IsNotFound
+		if !Private(err) && !unresolved {
 			t.Errorf("%s from a public page: %v", h, err)
 		}
 	}
