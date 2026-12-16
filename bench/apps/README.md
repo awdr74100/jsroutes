@@ -30,6 +30,7 @@ bench/apps/fetch-truth.sh immich grafana        # the served documents need the 
 python3 -I bench/apps/score.py [--binary PATH] [--no-scope-all] immich grafana [-- more jsroutes flags]
 bench/apps/stop.sh
 python3 -I bench/apps/score.py --table          # every app's last score
+python3 -I bench/apps/score.py --binary PATH --snapshot --no-scope-all   # keep what was fetched in snapshot/, for bench/gate
 ```
 
 Without `--binary`, `score.py` and `run.sh` build jsroutes from this

@@ -24,11 +24,16 @@ route its server has, so coverage of the document is a lower bound.
 
     python3 -I bench/apps/score.py [--binary PATH] [NAME ...] [-- jsroutes args]
     python3 -I bench/apps/score.py --extract [NAME ...]   # truth/raw -> truth/NAME.txt
+
+With --snapshot, every response of the first reading is also kept in
+snapshot/NAME/ - its body, and its status and headers in index.json - for
+bench/gate to serve offline. It adds to what is there and changes no score.
 """
 
 import argparse
 import base64
 import gzip
+import hashlib
 import http.cookiejar
 import http.client
 import http.server
@@ -229,10 +234,30 @@ HOP = {
 
 
 class Recorder:
-    def __init__(self):
+    def __init__(self, snapshot=None):
         self.lock = threading.Lock()
         self.fetched = []  # (url, status, content type, decoded body or None)
         self.refused = []
+        self.snapshot = snapshot  # a directory to keep each response in, or None
+        self.kept = {}  # url -> status, headers and body file, for index.json
+
+    def keep(self, url, r, body):
+        name = hashlib.sha256(url.encode()).hexdigest()[:24]
+        with open(os.path.join(self.snapshot, name), "wb") as f:
+            f.write(body)
+        headers = {k: r.getheader(k) for k in ("Content-Type", "Content-Encoding", "Location") if r.getheader(k)}
+        with self.lock:
+            self.kept[url] = {"status": r.status, "headers": headers, "file": name}
+
+    def write_index(self, page):
+        path = os.path.join(self.snapshot, "index.json")
+        index = {"page": page, "responses": {}}
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                index["responses"] = json.load(f)["responses"]
+        index["responses"].update(self.kept)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(index, f, indent=1, sort_keys=True)
 
     def proxy(self):
         rec = self
@@ -274,6 +299,8 @@ class Recorder:
                 self.end_headers()
                 if self.command != "HEAD":
                     self.wfile.write(body)
+                    if rec.snapshot:
+                        rec.keep(self.path, r, body)
                 enc = (r.getheader("Content-Encoding") or "").lower()
                 try:
                     text = {"": lambda b: b, "gzip": gzip.decompress, "deflate": zlib.decompress}[enc](body)
@@ -323,8 +350,8 @@ def literal_paths(scripts):
 # ---- one app
 
 
-def read(binary, page, extra):
-    rec = Recorder()
+def read(binary, page, extra, snapshot=None):
+    rec = Recorder(snapshot)
     srv = rec.proxy()
     proxy = f"http://127.0.0.1:{srv.server_port}"
     try:
@@ -336,6 +363,8 @@ def read(binary, page, extra):
         )
     finally:
         srv.shutdown()
+    if snapshot:
+        rec.write_index(page)
     records = [json.loads(line) for line in out.stdout.splitlines() if line.strip()]
     return records, rec, out.returncode, out.stderr.strip()
 
@@ -382,10 +411,14 @@ def up(url):
         return False
 
 
-def score(app, binary, extra, doc, scope_all=True):
+def score(app, binary, extra, doc, scope_all=True, snapshot=False):
     origin = f"http://127.0.0.1:{app['port']}"
     page = origin + app["page"]
-    records, rec, code, err = read(binary, page, extra)
+    keep = None
+    if snapshot:
+        keep = os.path.join(HERE, "snapshot", app["name"])
+        os.makedirs(keep, exist_ok=True)
+    records, rec, code, err = read(binary, page, extra, keep)
     match = matcher(doc, app["prefix"], app["page"].rsplit("/", 1)[0])
     other_host = set()
     with_method, by_path, full, methodless = set(), set(), set(), set()
@@ -588,6 +621,7 @@ def main():
         help="print the table of every app's last score (work/NAME/score.json), running nothing",
     )
     ap.add_argument("--no-scope-all", action="store_true", help="skip the second reading with -scope all")
+    ap.add_argument("--snapshot", action="store_true", help="keep what the first reading fetched in snapshot/NAME/")
     ap.add_argument("names", nargs="*")
     args = ap.parse_args(argv)
     chosen = [a for a in apps() if not args.names or a["name"] in args.names]
@@ -622,7 +656,7 @@ def main():
             continue
         with open(truth, encoding="utf-8") as f:
             doc = Document(tuple(line.split(" ", 1)) for line in f.read().splitlines() if line)
-        s = score(app, binary, extra, doc, not args.no_scope_all)
+        s = score(app, binary, extra, doc, not args.no_scope_all, args.snapshot)
         s["noise"] = {k: sorted(v) for k, v in s["noise"].items()}
         with open(os.path.join(WORK, name, "score.json"), "w", encoding="utf-8") as f:
             json.dump(s, f, indent=1)

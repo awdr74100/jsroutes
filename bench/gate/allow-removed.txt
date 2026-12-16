@@ -1,0 +1,8 @@
+# Routes a change stops printing on purpose, one per line, tab-separated:
+#
+#   INPUT<TAB>METHOD URL<TAB>why it was wrong
+#
+# INPUT is a name from the gate's table (apps/grafana, realworld/NAME, ...),
+# METHOD is "-" for a route printed without one, and URL is as the gate shows
+# it (a page's origin cut off). Add a kind ("METHOD URL built") to allow one
+# kind alone. Lines are removed once the release that drops them is out.

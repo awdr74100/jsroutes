@@ -13,14 +13,18 @@ Go (the version in `go.mod`), [golangci-lint](https://golangci-lint.run) and
 task check   # what CI runs: format, go.mod, lint, tests, race, build
 task bench         # the RealWorld and client benchmarks; need Docker and Python 3
 task bench:apps    # real apps scored against their OpenAPI documents; about 45 minutes
+task bench:gate    # main against your change over every real input; a crash or a lost route fails
 ```
 
 ## What a change must show
 
 - **Equal or better.** A change to what is read must not lose a route the
-  last release found. Run `task bench` before and after and put both totals
-  in the PR (and `task bench:apps` for larger changes). A change that drops
-  something on purpose says why that is better.
+  last release found. Every PR that changes the resolver or the fetcher runs
+  `task bench:gate` and pastes its summary in the PR description: it runs
+  main and the change over every real input and fails on a crash, a timeout,
+  a slowdown, or a route no longer printed. A route dropped on purpose is
+  listed in `bench/gate/allow-removed.txt` with why it was wrong. Put the
+  totals of `task bench` before and after in the PR as well.
 - **No guessing.** A route is reported only where the code shows it. When a
   value could be more than one thing, leave the route out.
 - **No rule for one app.** Every rule follows the language or how bundlers
