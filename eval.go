@@ -113,6 +113,13 @@ type resolver struct {
 	globals        map[string]bool                      // names some script uses unbound: see globalUse
 	props          map[string]bool                      // member names mentioned other than to call a method: see memberUsedSafely
 	calledOn       map[string]map[string]bool           // methods called on a member of each name
+	classes        map[classKey]*classInfo              // what the allowlist reads of each class: see classInfoOf
+	names          map[binding]reached                  // what can be done to an instance through each name: see nameReached
+	made           map[place]reached                    // what can be done to each instance made: see instanceUses
+	safeClients    map[binding]bool                     // clients given by name that keep their base: see clientSafe
+	dyn            map[*file]bool                       // files with with or a direct eval: see dynamic
+	fromStrings    int                                  // whether a script makes code from a string, 0 not yet read: see codeMade
+	args           map[place][]int                      // where each argument of a call starts: see argStarts
 	paths          map[string]bool                      // member paths the scripts assign to: see memberWritten
 	changedNames   map[*file]map[boundName]bool         // names whose object something changes from outside: see changed
 	replaced       map[*file]map[methodKey]bool         // methods a file replaces: C.prototype.m = ..., this.m = ... in C

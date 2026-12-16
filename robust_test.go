@@ -58,7 +58,8 @@ func TestResolve_Linear(t *testing.T) {
 		}
 		return b.String()
 	}
-	for _, c := range []struct {
+	perfs := injectedPerfs()
+	for _, c := range append([]struct {
 		name, src string
 		mb        uint64 // allocation limit in MB, where allocation is the cost
 	}{
@@ -186,7 +187,7 @@ func TestResolve_Linear(t *testing.T) {
 		// 20000 a linear read has room to spare, and one that grows with the
 		// square of the chain still takes minutes
 		{"defaults calling each other", `const B="/api";` + seq(20000, func(i int) string { return fmt.Sprintf("function g%d(p=g%d()){return fetch(B+p)}", i, i+1) }), 0},
-	} {
+	}, linearRows(perfs)...) {
 		t.Run(c.name, func(t *testing.T) {
 			var m0, m1 runtime.MemStats
 			runtime.ReadMemStats(&m0)
@@ -227,7 +228,7 @@ func TestResolve_Deadline(t *testing.T) {
 			Script{URL: site + "main.js", Source: "import * as root from './n0.js';window.x=root;fetch(root.v+'/z')"})
 	}
 	one := func(src string) []Script { return []Script{{URL: site + "a.js", Source: src}} }
-	for _, c := range []struct {
+	deadlined := []struct {
 		name    string
 		scripts []Script
 	}{
@@ -247,7 +248,14 @@ func TestResolve_Deadline(t *testing.T) {
 		}) + "fetch(m0('/api'))")},
 		{"curried arrows", one("const B='/api';const g=" + seq(40000, func(i int) string { return fmt.Sprintf("a%d=>", i) }) + "fetch(B+'/y'+a0);")},
 		{"calls nested in their arguments", one(`function f(a){return "/p"+a}fetch(` + strings.Repeat("f(", 80000) + `"/x"` + strings.Repeat(")", 80000) + ")")},
-	} {
+	}
+	for _, c := range injectedPerfs() {
+		deadlined = append(deadlined, struct {
+			name    string
+			scripts []Script
+		}{c.name, one(c.src)})
+	}
+	for _, c := range deadlined {
 		t.Run(c.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 			defer cancel()
@@ -258,6 +266,50 @@ func TestResolve_Deadline(t *testing.T) {
 			}
 		})
 	}
+}
+
+// injectedPerfs are inputs of one client given to many instances, many
+// classes, many members, or to a class of many fields: what each name,
+// class and instance allows is read once.
+func injectedPerfs() []struct{ name, src string } {
+	seq := func(n int, f func(i int) string) string {
+		var b strings.Builder
+		for i := range n {
+			b.WriteString(f(i))
+		}
+		return b.String()
+	}
+	clientOf := func(body string) string { return "const api=axios.create({baseURL:'/api'});" + body }
+	cls := "class S{constructor(h){this.h=h}static k(){}l(){return this.h.get('/i')}}"
+	return []struct{ name, src string }{
+		{"one client used fifty thousand times", clientOf(cls + strings.Repeat("new S(api).l();", 5000) + strings.Repeat("api.get('/x');", 50000))},
+		{"one client given to thirty thousand instances", clientOf(cls + strings.Repeat("new S(api).l();", 32000))},
+		{"one client given to many classes", clientOf(seq(8000, func(i int) string {
+			return fmt.Sprintf("class C%d{constructor(h){this.h=h}l(){return this.h.get('/i%d')}}new C%d(api);", i, i, i)
+		}))},
+		{"instances stored as many members", clientOf(seq(8000, func(i int) string {
+			return fmt.Sprintf("class C%d{constructor(h){this.h=h}l(){return this.h.get('/i%d')}}app.$c%d=new C%d(api);app.$c%d.l();", i, i, i, i, i)
+		}))},
+		{"static calls beside instances", clientOf(cls + strings.Repeat("S.k();new S(api).l();", 8000))},
+		{"a class of many injected fields", clientOf("class S{constructor(" + seq(4000, func(i int) string { return fmt.Sprintf("a%d,", i) }) + "){" +
+			seq(4000, func(i int) string { return fmt.Sprintf("this.a%d=a%d;", i, i) }) + "}" +
+			seq(4000, func(i int) string { return fmt.Sprintf("m%d(){return this.a%d.get('/x%d')}", i, i, i) }) + "}new S(" + strings.Repeat("api,", 4000) + ");")},
+	}
+}
+
+// linearRows gives inputs as rows of TestResolve_Linear.
+func linearRows(in []struct{ name, src string }) []struct {
+	name, src string
+	mb        uint64
+} {
+	out := make([]struct {
+		name, src string
+		mb        uint64
+	}, len(in))
+	for i, c := range in {
+		out[i].name, out[i].src = c.name, c.src
+	}
+	return out
 }
 
 // TestResolve_Cycles leaves cyclic names unknown, whatever the read order.

@@ -607,14 +607,19 @@ func (f *file) classOf(lo int) *class {
 // className returns the class bound to name, or nil if none is or several
 // are, since those cannot be told apart.
 func (f *file) className(name string) *class {
-	var found *class
-	for i := range f.cls {
-		if f.cls[i].name == name {
-			if found != nil {
-				return nil
+	if f.byName == nil {
+		// indexed once: a file of many classes looks each up at once
+		f.byName = map[string]int{}
+		for i := range f.cls {
+			if _, seen := f.byName[f.cls[i].name]; seen {
+				f.byName[f.cls[i].name] = -1 // two of one name: neither is the class
+			} else {
+				f.byName[f.cls[i].name] = i
 			}
-			found = &f.cls[i]
 		}
 	}
-	return found
+	if i, ok := f.byName[name]; ok && i >= 0 {
+		return &f.cls[i]
+	}
+	return nil
 }

@@ -93,23 +93,32 @@ func (g *fn) methodWrites(p string) []methodWrite {
 // Object.assign(name, {method: "PUT"}). A write it cannot read - another
 // value, another object merged in - leaves the method unknown.
 func methodWritesOf(u *unit, name string) []methodWrite {
-	f := u.f
-	var out []methodWrite
-	for _, i32 := range u.toks {
-		i := int(i32)
-		if !f.ts[i].id(name) || f.at(i-1).p(".") || f.at(i-1).p("?.") {
-			continue
-		}
-		switch {
-		case f.at(i+1).p(".") && f.at(i+2).id("method"):
-			out = appendWrite(out, f, name, i+3)
-		case f.at(i+1).p("[") && f.at(i+2).is(kStr, "method") && f.at(i+3).p("]"):
-			out = appendWrite(out, f, name, i+4)
-		case f.at(i-1).p("(") && f.at(i-2).id("assign") && f.at(i-3).p(".") && f.at(i-4).id("Object") && f.at(i+1).p(","):
-			out = appendAssigned(out, f, i+2)
+	if u.methodWrites == nil {
+		// every name's writes in one pass over the unit, so that a
+		// function of many parameters is not read once for each
+		u.methodWrites = map[string][]methodWrite{}
+		f := u.f
+		for _, i32 := range u.toks {
+			i := int(i32)
+			t := f.ts[i]
+			if t.k != kID || f.at(i-1).p(".") || f.at(i-1).p("?.") {
+				continue
+			}
+			w := u.methodWrites[t.v]
+			switch {
+			case f.at(i+1).p(".") && f.at(i+2).id("method"):
+				w = appendWrite(w, f, t.v, i+3)
+			case f.at(i+1).p("[") && f.at(i+2).is(kStr, "method") && f.at(i+3).p("]"):
+				w = appendWrite(w, f, t.v, i+4)
+			case f.at(i-1).p("(") && f.at(i-2).id("assign") && f.at(i-3).p(".") && f.at(i-4).id("Object") && f.at(i+1).p(","):
+				w = appendAssigned(w, f, i+2)
+			default:
+				continue
+			}
+			u.methodWrites[t.v] = w
 		}
 	}
-	return out
+	return u.methodWrites[name]
 }
 
 // appendWrite reads the assignment at j to name.method, if there is one.
