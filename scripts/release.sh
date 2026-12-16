@@ -5,8 +5,9 @@
 #
 # Run it from a terminal, on main as it is on origin. It takes no
 # arguments: the version is chosen from a menu, never guessed. Needs
-# git-cliff, and GITHUB_TOKEN so that the changelog links pull requests
-# and contributors (without it, entries link commits).
+# git-cliff (brew install git-cliff). Entries link their pull requests from
+# the commits alone; contributors are named by their GitHub account, for
+# which the gh CLI's token is borrowed when GITHUB_TOKEN is not set.
 set -eu
 
 die() { echo "release: $*" >&2; exit 1; }
@@ -14,13 +15,17 @@ ask() { printf '%s' "$1"; read -r REPLY || { echo; die "no answer"; }; }
 
 [ "$#" -eq 0 ] || die "takes no arguments; the version is chosen from a menu"
 [ -t 0 ] && [ -t 1 ] || die "run it from a terminal"
-command -v git-cliff >/dev/null || die "git-cliff is not installed (https://git-cliff.org/docs/installation)"
+command -v git-cliff >/dev/null || die "git-cliff is not installed: brew install git-cliff (or https://git-cliff.org/docs/installation)"
 cd "$(git rev-parse --show-toplevel)"
 [ "$(git branch --show-current)" = main ] || die "not on main"
 [ -z "$(git status --porcelain)" ] || die "the working tree is not clean"
 git fetch -q origin main || die "could not fetch origin/main"
 [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || die "main is not origin/main: pull or push first"
-[ -n "${GITHUB_TOKEN:-}" ] || echo "release: GITHUB_TOKEN is not set; the changelog will link commits, not pull requests"
+if [ -z "${GITHUB_TOKEN:-}" ] && command -v gh >/dev/null; then
+  GITHUB_TOKEN=$(gh auth token 2>/dev/null || true)
+  export GITHUB_TOKEN
+fi
+[ -n "${GITHUB_TOKEN:-}" ] || echo "release: no GitHub token (GITHUB_TOKEN, or gh auth login); contributors are named without their account"
 
 last=$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || echo v0.0.0)
 suggested=$(git-cliff --offline --bumped-version 2>/dev/null) || die "git-cliff could not work out the next version"
@@ -53,7 +58,8 @@ done
 git rev-parse -q --verify "refs/tags/$version" >/dev/null && die "$version is already tagged"
 
 go test -race ./...
-git-cliff --tag "$version" -o CHANGELOG.md
+# only the new release is added: what is written above earlier ones stays
+git-cliff --unreleased --tag "$version" --prepend CHANGELOG.md
 git add CHANGELOG.md
 git commit -q -m "chore(release): $version"
 git tag -a "$version" -m "$version"

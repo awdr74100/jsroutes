@@ -104,10 +104,13 @@ task release    # cut a release (maintainers)
 
 ## Releasing
 
-`task release` runs `scripts/release.sh`: it needs a clean `main` equal to
-`origin/main` and a terminal, offers the version git-cliff infers (before
-1.0 a feature bumps the minor, a fix the patch; `v1.0.0` only by choice),
-runs the tests, writes `CHANGELOG.md`, commits `chore(release): vX.Y.Z`,
+`task release` runs `scripts/release.sh`: it needs git-cliff (`brew install
+git-cliff`), a clean `main` equal to `origin/main` and a terminal, offers the
+version git-cliff infers (before 1.0 a feature bumps the minor, a fix the
+patch; `v1.0.0` only by choice), runs the tests, adds the new release to the
+top of `CHANGELOG.md` - each entry linked to its pull request, each
+contributor to their account through the gh CLI's token - commits
+`chore(release): vX.Y.Z`,
 tags, and asks before pushing (default no). The maintainer's push to `main`
 bypasses the pull-request rule for this one commit. The pushed tag starts
 `release.yml`: tests, GoReleaser builds a draft release for every platform,

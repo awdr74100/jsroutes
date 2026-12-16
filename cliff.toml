@@ -1,5 +1,7 @@
 # git-cliff: CHANGELOG.md from Conventional Commits, each entry linked to its
-# pull request (or, committed straight to main, its commit).
+# pull request - read from the "(#123)" a squash merge ends its title with -
+# or, committed straight to main, its commit. Contributors are named by their
+# GitHub account, which needs a token: release.sh borrows the gh CLI's.
 
 [remote.github]
 owner = "awdr74100"
@@ -20,19 +22,19 @@ body = """
 ### {{ group | striptags | trim }}
 
 {% for commit in commits %}\
-- {% if commit.scope %}**{{ commit.scope }}:** {% endif %}{{ commit.message | upper_first }}\
-{% if commit.remote.pr_number %} ([#{{ commit.remote.pr_number }}](https://github.com/awdr74100/jsroutes/pull/{{ commit.remote.pr_number }}))\
+- {% if commit.scope %}**{{ commit.scope }}:** {% endif %}{{ commit.message | split(pat=" (#") | first | upper_first }}\
+{% if commit.links %} ([{{ commit.links[0].text }}]({{ commit.links[0].href }}))\
 {% else %} ([{{ commit.id | truncate(length=7, end="") }}](https://github.com/awdr74100/jsroutes/commit/{{ commit.id }})){% endif %}
 {% endfor %}\
 {% endfor %}
 ### ❤️ Contributors
 
-{% for commit in commits | filter(attribute="remote.username") | unique(attribute="remote.username") %}{% if "[bot]" not in commit.remote.username %}\
+{% for commit in commits | unique(attribute="author.name") %}{% if "[bot]" not in commit.author.name %}\
+{% if commit.remote.username %}\
 - {{ commit.author.name }} ([@{{ commit.remote.username }}](https://github.com/{{ commit.remote.username }}))
-{% endif %}{% endfor %}\
-{% for commit in commits | unique(attribute="author.email") %}{% if not commit.remote.username and "[bot]" not in commit.author.name %}\
+{% else %}\
 - {{ commit.author.name }}
-{% endif %}{% endfor %}
+{% endif %}{% endif %}{% endfor %}
 """
 trim = true
 
@@ -43,9 +45,10 @@ split_commits = false
 protect_breaking_commits = true
 tag_pattern = "v[0-9].*"
 sort_commits = "oldest"
-commit_preprocessors = [
-  # a squash merge's "(#123)" is said by the link, not the subject
-  { pattern = '\s*\(#[0-9]+\)$', replace = "" },
+# a squash merge's "(#123)" becomes the entry's link; the template leaves it
+# out of the subject
+link_parsers = [
+  { pattern = '(?m)\(#([0-9]+)\)$', text = "#$1", href = "https://github.com/awdr74100/jsroutes/pull/$1" },
 ]
 commit_parsers = [
   { message = "^chore\\(release\\)", skip = true },
