@@ -35,6 +35,13 @@ func TestResolve_Linear(t *testing.T) {
 		mb        uint64 // allocation limit in MB, where allocation is the cost
 	}{
 		{"nested functions", rep("function f(a){", 20000) + rep("}", 20000), 0},
+		// a value inside what a filled request sends - a branch of a choice
+		// in a name its address reads - reading names that each read the
+		// one before, many times over
+		{"names read through names in a filled request", `const B="/api";function q(a){const v0=h();` +
+			seq(59, func(i int) string {
+				return fmt.Sprintf("const v%d=h(%s);", i+1, strings.TrimSuffix(rep(fmt.Sprintf("v%d,", i), 80), ","))
+			}) + "const r=a.startsWith(\"/\")?a:`/${v59}`,c=`${B}${r}`;return fetch(c)}q(\"/tags\")", 0},
 		{"nested functions sending", `const B="/api";` + rep("function f(a){fetch(B+a);", 2000) + rep("}", 2000), 0},
 		{"nested arrows", rep("(a)=>", 40000) + "1", 0},
 		{"nested classes", rep("class A{m(){", 20000) + rep("}}", 20000), 0},

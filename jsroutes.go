@@ -187,6 +187,7 @@ func read(ctx context.Context, s Script, resolve func(from, spec string) string)
 		return nil
 	}
 	f.settled = true
+	picks(f)
 	escapes(f)
 	return f
 }
@@ -404,6 +405,9 @@ type scan struct {
 	bases                map[memoKey]bool
 	filled               map[*file]map[int]bool
 	routed               map[*file]map[int]bool // the requests a wrapper's calls built a route of
+	routedFns            map[*unit]bool         // the functions with such a request, worked out once
+	paramUses            map[useKey]paramUse    // what each name in them comes to
+	fed                  map[*unit][]span       // and what their requests send
 	consumed, standalone map[string]int
 	literalDefs          map[memoKey][]string // names assigned a lone literal, and those literals
 	files                []*file
@@ -419,6 +423,7 @@ func (r *resolver) routes(files []*file) Result {
 	sc := &scan{
 		r: r, found: map[routeKey]*seen{}, bases: map[memoKey]bool{}, filled: map[*file]map[int]bool{},
 		consumed: map[string]int{}, standalone: map[string]int{}, literalDefs: map[memoKey][]string{}, files: files,
+		paramUses: map[useKey]paramUse{}, fed: map[*unit][]span{},
 		asked: map[string]bool{},
 	}
 	for _, f := range files {
@@ -565,11 +570,8 @@ func (sc *scan) at(f *file, i int) int {
 		return max(end, i+1)
 	}
 	vals, used := r.values(f, u, i, nodes, client, base)
-	if !sink && base == nil && relative(vals) && argument(f, i, end) {
-		// a relative value handed to a call that sends nothing: an action's
-		// type, a storage key, a message
-		countLiterals(nodes, sc.standalone)
-		return i + 1
+	if next, ok := sc.noRoute(f, u, i, end, nodes, vals, sink, base != nil); ok {
+		return next
 	}
 	if vals == nil || used == 0 && !sc.sentAsWritten(f, i, nodes, vals, sink) {
 		// nothing built, unless a request is sent to the value as written, in
@@ -589,6 +591,251 @@ func (sc *scan) at(f *file, i int) int {
 	}
 	sc.nested(f, i, end)
 	return max(end, i+1)
+}
+
+// noRoute reads what is no route of its own, returning where to go on:
+// a value of a function's own parameters, in a function whose requests
+// its calls filled with routes, is a piece of those, its leading name a
+// base as it is there (an expression or a group is read as before: what
+// it holds may be a request of its own); a value no statement uses, or a
+// link to part of a document, is nothing a request sends - a fragment
+// never reaches a server - and neither is a relative value handed to a
+// call that sends nothing: an action's type, a storage key, a message.
+func (sc *scan) noRoute(f *file, u *unit, i, end int, nodes []node, vals []string, sink, based bool) (int, bool) {
+	if fn := sc.callsRouted(u); plain(nodes) && fn != nil && sc.feeds(f, fn, i, end) && sc.usesParam(nodes, u, fn) {
+		sc.base(u, nodes, i)
+		countLiterals(nodes, sc.consumed)
+		return max(end, i+1), true
+	}
+	if !sink && writtenToMember(f, i) && linksFragment(vals) {
+		// an error's link to its documentation: the leading name stays
+		// the base it is elsewhere
+		sc.base(u, nodes, i)
+		countLiterals(nodes, sc.consumed)
+		return i + 1, true
+	}
+	if !sink && (discarded(f, i, end) || !based && relative(vals) && argument(f, i, end)) {
+		countLiterals(nodes, sc.standalone)
+		return i + 1, true
+	}
+	return 0, false
+}
+
+// writtenToMember reports whether the expression at i is the value an
+// assignment writes to a member: x.y = value.
+func writtenToMember(f *file, i int) bool {
+	return f.at(i-1).p("=") && f.at(i-2).k == kID && (f.at(i-3).p(".") || f.at(i-3).p("?."))
+}
+
+// feeds reports whether i..end lies in what one of fn's filled requests
+// sends: its address, or the value of a name the address reads, bound once
+// in fn, and so on. A value fn builds and returns, or opens, beside its
+// request is not part of it.
+func (sc *scan) feeds(f *file, fn *unit, i, end int) bool {
+	spans, ok := sc.fed[fn]
+	if !ok {
+		spans = sc.fedBy(f, fn)
+		sc.fed[fn] = spans
+	}
+	for _, s := range spans {
+		if s.lo <= i && end <= s.hi {
+			return true
+		}
+	}
+	return false
+}
+
+// fedBy returns the spans fn's filled requests send: each address, and the
+// value of each name they read through, transitively, each once.
+func (sc *scan) fedBy(f *file, fn *unit) []span {
+	var spans []span
+	seen := map[useKey]bool{}
+	var read func(at *unit, ts []tok)
+	read = func(at *unit, ts []tok) {
+		for _, t := range ts {
+			switch t.k {
+			case kTpl:
+				for _, p := range t.parts() {
+					if p.expr {
+						read(at, lex(p.s, exprTokens))
+					}
+				}
+			case kID:
+				o := at.owner(t.v)
+				k := useKey{fn, o, t.v}
+				if o == nil || !fn.holds(o) || seen[k] || o.bound[t.v] != 1 || sc.r.over() {
+					continue
+				}
+				seen[k] = true
+				if v, ok := o.tally.value[t.v]; ok {
+					spans = append(spans, v)
+					read(o, f.ts[v.lo:v.hi])
+				}
+			case kStr, kNum, kRe, kP, kNone: // nothing that names a value
+			}
+		}
+	}
+	for _, pos := range slices.Sorted(maps.Keys(sc.routed[f])) {
+		if pos < fn.lo || pos >= fn.hi {
+			continue
+		}
+		hi := len(f.ts)
+		if e := int(f.encl[pos]); e >= 0 {
+			hi = f.closing(e)
+		}
+		a := span{pos, exprEnd2(f, pos, hi)}
+		spans = append(spans, a)
+		read(f.unitAt(pos), f.ts[a.lo:a.hi])
+	}
+	return spans
+}
+
+// discarded reports whether the expression at i..end is a statement of its
+// own, whose value nothing uses.
+func discarded(f *file, i, end int) bool {
+	prev := f.at(i - 1)
+	return (i == 0 || prev.p(";") || prev.p("{") || prev.p("}")) && (f.at(end).p(";") || f.at(end).p("}")) &&
+		(!prev.p("{") || block(f, i-1))
+}
+
+// linksFragment reports whether a value names a fragment of a document:
+// "#" and a name, which a page links to and no request sends.
+func linksFragment(vals []string) bool {
+	for _, v := range vals {
+		if k := strings.IndexByte(v, '#'); k >= 0 && k+1 < len(v) && (v[k+1] >= 'a' && v[k+1] <= 'z' || v[k+1] >= 'A' && v[k+1] <= 'Z') {
+			return true
+		}
+	}
+	return false
+}
+
+// plain reports whether a value is only templates, strings and names
+// joined.
+func plain(nodes []node) bool {
+	return !slices.ContainsFunc(nodes, func(n node) bool { return n.k == 'x' || n.k == 'g' })
+}
+
+// usesParam reports whether an expression read in scope at uses one of
+// fn's parameters, itself or through names bound once, in fn or a block
+// in it, to values that do. What a binding comes to is worked out once,
+// so the work is linear in the size of the function whatever its names
+// refer to.
+func (sc *scan) usesParam(nodes []node, at, fn *unit) bool {
+	for _, n := range nodes {
+		switch n.k {
+		case 'r':
+			if sc.uses(fn, at, n.names[0]) {
+				return true
+			}
+		case 'g':
+			if sc.usesParam(n.group, at, fn) {
+				return true
+			}
+		case 'x':
+			if sc.toksUse(fn, at, n.f.ts[n.lo:n.hi]) {
+				return true
+			}
+		case 't':
+			for _, p := range n.parts {
+				if p.expr && sc.toksUse(fn, at, lex(p.s, exprTokens)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// paramUse is what a name bound in a function comes to: being worked out,
+// using none of its parameters, or using one.
+type paramUse int8
+
+const (
+	useUnknown paramUse = iota
+	useVisiting
+	useNone
+	useParam
+)
+
+type useKey struct {
+	fn, owner *unit
+	name      string
+}
+
+// uses reports whether name, read in scope at, is a parameter of fn or a
+// name fn (or a block in it) binds once to an expression using one.
+func (sc *scan) uses(fn, at *unit, name string) bool {
+	o := at.owner(name)
+	if o == nil || !fn.holds(o) {
+		return false
+	}
+	if o == fn && slices.Contains(fn.params, name) {
+		return true
+	}
+	k := useKey{fn, o, name}
+	switch sc.paramUses[k] {
+	case useParam:
+		return true
+	case useNone, useVisiting: // a name met again on its own way is no use
+		return false
+	case useUnknown:
+	}
+	s, ok := o.tally.value[name]
+	if !ok || o.bound[name] != 1 || sc.r.over() {
+		sc.paramUses[k] = useNone
+		return false
+	}
+	sc.paramUses[k] = useVisiting
+	got := sc.toksUse(fn, o, fn.f.ts[s.lo:s.hi])
+	sc.paramUses[k] = useNone
+	if got {
+		sc.paramUses[k] = useParam
+	}
+	return got
+}
+
+func (sc *scan) toksUse(fn, at *unit, ts []tok) bool {
+	for _, t := range ts {
+		if t.k == kID && sc.uses(fn, at, t.v) {
+			return true
+		}
+		if t.k == kTpl {
+			for _, p := range t.parts() {
+				if p.expr && sc.toksUse(fn, at, lex(p.s, exprTokens)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// callsRouted returns the function around u when a request in it was
+// filled from its calls with a route, or nil.
+func (sc *scan) callsRouted(u *unit) *unit {
+	for u != nil && !u.fn {
+		u = u.parent
+	}
+	if u == nil {
+		return nil
+	}
+	if sc.routedFns == nil {
+		sc.routedFns = map[*unit]bool{}
+		for g, at := range sc.routed {
+			for pos := range at {
+				for w := g.unitAt(pos); w != nil; w = w.parent {
+					if w.fn {
+						sc.routedFns[w] = true
+						break
+					}
+				}
+			}
+		}
+	}
+	if sc.routedFns[u] {
+		return u
+	}
+	return nil
 }
 
 // nested counts the string literals inside calls and brackets within
@@ -1627,6 +1874,23 @@ func (g *fn) readsURL() bool {
 	for j := g.u.lo; j+2 < g.u.hi; j++ {
 		if t := f.ts[j]; t.k == kID && slices.Contains(g.params, t.v) && f.ts[j+1].p(".") &&
 			(f.ts[j+2].id("url") || f.ts[j+2].id("path")) && !f.at(j-1).p(".") {
+			return true
+		}
+		if t := f.ts[j]; t.p("=") && f.at(j-1).p("}") && f.ts[j+1].k == kID && slices.Contains(g.params, f.ts[j+1].v) && destructuresURL(f, int(f.pair[j-1]), j-1) {
+			return true // const {url: u} = opts
+		}
+	}
+	return false
+}
+
+// destructuresURL reports whether the pattern open..shut takes url or path
+// out of the object, as a key of its own.
+func destructuresURL(f *file, open, shut int) bool {
+	if open < 0 || open >= shut || !f.ts[open].p("{") {
+		return false
+	}
+	for k := open + 1; k < shut; k = exprEnd2(f, k, shut) + 1 {
+		if t := f.at(k); (t.id("url") || t.id("path")) && (f.at(k+1).p(":") || f.at(k+1).p(",") || k+1 == shut) {
 			return true
 		}
 	}

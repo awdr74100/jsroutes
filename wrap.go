@@ -48,6 +48,17 @@ type sink struct {
 	method string
 	says   span   // where an options object bound to a name sets the method, read per call
 	opts   string // or the parameter fetch's options are: its method is the call's
+	parts  []optPart
+}
+
+// optPart is what one member of a request's options object contributes to
+// its method, in order: a method written ('m', at its value), a spread of
+// the options parameter ('p', named), a spread of anything else ('o', at
+// its expression). The last that sets the method is the one sent.
+type optPart struct {
+	kind byte
+	name string
+	at   span
 }
 
 // call is a function call: the callee, its position, and each argument
@@ -560,6 +571,10 @@ func (r *resolver) sinkIn(fns map[fnKey]*fn, g *fn, i int) (sink, bool) {
 	sk := sink{nodes: nodes, at: i, method: method}
 	if p := f.at(end + 1).v; fetches && f.at(end).p(",") && f.at(end+1).k == kID && f.at(end+2).p(")") && slices.Contains(g.params, p) {
 		sk.method, sk.opts = "", p // fetch(url, opts): opts as each call passes it
+	} else if parts, p, ok := spreadOptions(f, end, g.params); fetches && ok {
+		// fetch(url, {...opts, headers}): the same, but read in order with
+		// what is written and spread around it
+		sk.method, sk.opts, sk.parts = "", p, parts
 	} else if says, named := optionsNamed(f, end); fetches && named {
 		sk.method, sk.says = "", says
 	} else if e := int(f.encl[i]); method == "" && f.at(i-1).p(":") && e >= 0 && f.ts[e].p("{") {
@@ -568,6 +583,166 @@ func (r *resolver) sinkIn(fns map[fnKey]*fn, g *fn, i int) (sink, bool) {
 		sk.says = optionSaid(f, end, "method") // {method: m}: m is read per call
 	}
 	return sk, true
+}
+
+// spreadOptions reads an options object after the comma at end that
+// spreads a parameter of the function - {...opts, onRequest() {}} sends
+// what opts says, as opts itself would - as the parts that set its method,
+// in order, and names the parameter.
+func spreadOptions(f *file, end int, params []string) ([]optPart, string, bool) {
+	if !f.at(end).p(",") || !f.at(end+1).p("{") {
+		return nil, "", false
+	}
+	open := end + 1
+	shut := f.closing(open)
+	var parts []optPart
+	param := ""
+	for k := open + 1; k < shut; k = exprEnd2(f, k, shut) + 1 {
+		stop := exprEnd2(f, k, shut)
+		switch t := f.at(k); {
+		case t.p("...") && f.at(k+1).k == kID && slices.Contains(params, f.at(k+1).v) && stop == k+2:
+			parts = append(parts, optPart{kind: 'p', name: f.at(k + 1).v})
+			if param == "" {
+				param = f.at(k + 1).v
+			}
+		case t.p("..."):
+			parts = append(parts, optPart{kind: 'o', at: span{k + 1, stop}})
+		case (t.id("method") || t.is(kStr, "method")) && f.at(k+1).p(":"):
+			parts = append(parts, optPart{kind: 'm', at: span{k + 2, stop}})
+		case t.id("method") && stop == k+1:
+			parts = append(parts, optPart{kind: 'm', at: span{k, k + 1}}) // {method}: the name's value
+		}
+	}
+	return parts, param, param != ""
+}
+
+// partsMethods reads the method a spread options object sends for the call
+// being read: each part in order, the last that sets it winning. A part
+// whose value is unknown leaves the method unknown until a later one sets
+// it; options that end with none set send GET.
+func (r *resolver) partsMethods(f *file, s sink, at *unit) []string {
+	vals, known := []string{absent}, true
+	for _, p := range s.parts {
+		switch p.kind {
+		case 'm':
+			vals = r.methodChoice(at, f, p.at.lo, p.at.hi, s.at)
+			known = vals != nil
+		case 'p':
+			vals, known = r.spreadParam(p.name, vals, known)
+		case 'o':
+			vals, known = r.spreadOther(at, f, p.at, s.at, vals, known)
+		}
+	}
+	if !known {
+		return []string{""}
+	}
+	return httpMethods(vals)
+}
+
+// spreadParam is what spreading the parameter name does to the method:
+// nothing where the call passed none or options that set none, the
+// options' method where they set one, and unknown where they are unknown.
+func (r *resolver) spreadParam(name string, vals []string, known bool) ([]string, bool) {
+	said := r.env.vals[name+".method"]
+	switch {
+	case slices.Equal(r.env.vals[name], []string{absent}), all(said, absent):
+		return vals, known
+	case said == nil || slices.Contains(said, unknownParam):
+		return nil, false
+	}
+	return said, true
+}
+
+// spreadOther is what spreading the expression at sp does to the method: a
+// parameter's options as for the options parameter; an object bound once
+// sets its method or leaves it; a choice of two object literals gives what
+// each would; anything else leaves it unknown.
+func (r *resolver) spreadOther(at *unit, f *file, sp span, pos int, vals []string, known bool) ([]string, bool) {
+	ts := f.ts
+	if sp.hi == sp.lo+1 && ts[sp.lo].k == kID {
+		name := ts[sp.lo].v
+		if _, given := r.env.vals[name]; given {
+			return r.spreadParam(name, vals, known)
+		}
+		o := at.owner(name)
+		if o == nil || o.bound[name] != 1 {
+			return nil, false
+		}
+		obj, ok := o.objects[name]
+		if !ok {
+			return nil, false
+		}
+		m, has := obj["method"]
+		if !has {
+			return vals, known
+		}
+		if v, ok := m.(string); ok {
+			return []string{v}, true
+		}
+		return nil, false
+	}
+	if ts[sp.lo].p("(") && f.closing(sp.lo) == sp.hi-1 {
+		return r.spreadChoice(at, f, span{sp.lo + 1, sp.hi - 1}, pos, vals, known)
+	}
+	return nil, false
+}
+
+// spreadChoice is what spreading (c ? {...} : {...}) does to the method:
+// what each object literal would, together.
+func (r *resolver) spreadChoice(at *unit, f *file, in span, pos int, vals []string, known bool) ([]string, bool) {
+	ts := f.ts
+	q := topLevel(ts, in.lo, in.hi, "?")
+	if q < 0 {
+		return nil, false
+	}
+	c := topLevel(ts, q+1, in.hi, ":")
+	if c < 0 {
+		return nil, false
+	}
+	var out []string
+	for _, b := range []span{{q + 1, c}, {c + 1, in.hi}} {
+		if !ts[b.lo].p("{") || f.closing(b.lo) != b.hi-1 {
+			return nil, false
+		}
+		m := methodIn(f, b.lo, "method")
+		switch {
+		case m.at.hi > m.at.lo:
+			v := r.methodChoice(at, f, m.at.lo, m.at.hi, pos)
+			if v == nil {
+				return nil, false
+			}
+			out = append(out, v...)
+		case m.decided, !known:
+			return nil, false // a spread of its own, or a method unknown before
+		default:
+			out = append(out, vals...)
+		}
+	}
+	return out, true
+}
+
+// methodChoice evaluates a method's value: each branch of a choice, and
+// undefined, void 0 or null as no method, which sends GET.
+func (r *resolver) methodChoice(u *unit, f *file, s, e, at int) []string {
+	if s >= e {
+		return nil
+	}
+	ts := f.ts
+	if q := topLevel(ts, s, e, "?"); q >= 0 {
+		c := topLevel(ts, q+1, e, ":")
+		if c < 0 {
+			return nil
+		}
+		a, b := r.methodChoice(u, f, q+1, c, at), r.methodChoice(u, f, c+1, e, at)
+		if a == nil || b == nil {
+			return nil
+		}
+		return capped(append(a, b...))
+	}
+	if unset(ts[s:e]) || e == s+1 && ts[s].id("null") {
+		return []string{absent}
+	}
+	return r.expression(u, f, s, e, at, 0)
 }
 
 // optionSaid returns where the object literal after the comma at end sets
@@ -608,6 +783,9 @@ func (r *resolver) objectArgAt(f *file, u *unit, open, at int) *objectArg {
 			o.spread = true
 		case (key.k == kID || key.k == kStr) && f.at(k+1).p(":"):
 			v := r.expression(u, f, k+2, stop, at, 0)
+			if key.v == "method" {
+				v = r.methodChoice(u, f, k+2, stop, at)
+			}
 			if v == nil {
 				v = []string{unknownParam}
 			}
@@ -801,28 +979,75 @@ func (r *resolver) send(g *fn, s sink, method string, emit func(*file, int, stri
 	if v == nil || n == 0 {
 		return
 	}
-	m := s.method
-	if m == "" && s.opts != "" && r.env != nil {
-		switch said := r.env.vals[s.opts+".method"]; {
-		case len(said) == 1:
-			m = httpMethod(said[0])
-		case slices.Equal(r.env.vals[s.opts], []string{absent}):
-			m = "GET" // fetch(url) with no options
-		}
-	}
-	if m == "" && s.says.hi > s.says.lo {
-		if said := r.expression(at, g.u.f, s.says.lo, s.says.hi, s.at, 0); len(said) == 1 {
-			m = httpMethod(said[0])
-		}
-	}
-	if m == "" {
-		m = method
-	}
+	ms := r.sinkMethods(g, s, at, method)
 	for _, x := range v {
 		if p := shape(x); p != "" {
-			emit(g.u.f, s.at, p, m, queryNames(x))
+			for _, m := range ms {
+				emit(g.u.f, s.at, p, m, queryNames(x))
+			}
 			filled[g.u.f][s.at] = true
 		}
+	}
+}
+
+// sinkMethods returns the methods a function's request is sent with for
+// the call being read: its own, what the options the call passes say (a
+// choice of methods sends each), the method an options object sets, or
+// the one the call's object argument sets.
+func (r *resolver) sinkMethods(g *fn, s sink, at *unit, method string) []string {
+	ms := []string{s.method}
+	if len(s.parts) > 0 && r.env != nil {
+		ms = r.partsMethods(g.u.f, s, at)
+	} else if s.method == "" && s.opts != "" && r.env != nil {
+		switch said := r.env.vals[s.opts+".method"]; {
+		case slices.Equal(said, []string{absent}) && s.says.hi <= s.says.lo:
+			ms = []string{"GET"} // options that set no method
+		case slices.Equal(said, []string{absent}):
+			// the method written before the spread, read below
+		case len(said) > 0:
+			ms = httpMethods(said)
+		case slices.Equal(r.env.vals[s.opts], []string{absent}):
+			ms = []string{"GET"} // fetch(url) with no options
+		}
+	}
+	if ms[0] == "" && s.says.hi > s.says.lo {
+		if said := r.expression(at, g.u.f, s.says.lo, s.says.hi, s.at, 0); len(said) == 1 {
+			ms = []string{httpMethod(said[0])}
+		}
+	}
+	if len(ms) == 1 && ms[0] == "" {
+		ms = []string{method}
+	}
+	return ms
+}
+
+// httpMethods reads each value as a method; one that is no method leaves
+// the request's method unknown.
+func httpMethods(vals []string) []string {
+	var out []string
+	for _, v := range vals {
+		m := httpMethod(v)
+		if v == absent {
+			m = "GET" // no method: fetch's own
+		}
+		if m == "" {
+			return []string{""}
+		}
+		if !slices.Contains(out, m) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// members puts o.url and the like in env, read where an object literal
+// was passed as o. A literal that sets no method leaves o.method undefined.
+func members(env map[string][]string, p string, o *objectArg) {
+	for m, v := range o.members {
+		env[p+"."+m] = v
+	}
+	if _, set := o.members["method"]; !set && !o.spread {
+		env[p+".method"] = []string{absent}
 	}
 }
 
@@ -847,10 +1072,7 @@ func (g *fn) env(in given) (map[string][]string, string) {
 			env[p] = []string{unknownParam}
 		}
 		if have(k) && in.objs[k] != nil && g.u.bound[p] == 1 {
-			// o.url, read where an object literal was passed as o
-			for m, v := range in.objs[k].members {
-				env[p+"."+m] = v
-			}
+			members(env, p, in.objs[k])
 		}
 	}
 	said := map[string]bool{}

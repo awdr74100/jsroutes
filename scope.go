@@ -203,6 +203,7 @@ type unit struct {
 
 	bound   map[string]int      // number of times each name is bound here
 	names   map[string]span     // names bound once, and the expression they are bound to
+	picks   map[string]picked   // names destructured from a member path: {k: e} = a.b gives e a.b.k
 	objects map[string]object   // names bound once to an object literal of strings
 	imports map[string]imported // names bound by an import
 	exports map[string]exported // exports, by exported name
@@ -487,6 +488,100 @@ func (u *unit) settleNames() {
 	}
 }
 
+// destructured is a pattern that reads members of a name or member path:
+// const {a, b: c} = x.y, or ({a} = x). Each binding reads x.y.a, ...; a
+// rest element reads what is left, every member at once.
+type destructured struct {
+	open, shut int      // the pattern's braces
+	src        []string // the name and members it reads from; nil if not a path
+	srcAt      int      // where that path starts
+	keys       []pick
+}
+
+type pick struct {
+	key, name string
+	at        int  // the name's token
+	rest      bool // ...rest: every member left
+}
+
+// destructuringAt reads the pattern that the = at eq assigns, if it is an
+// object pattern assigned a name or member path and nothing more.
+func destructuringAt(f *file, eq int) (destructured, bool) {
+	shut := eq - 1
+	if !f.at(eq).p("=") || !f.at(shut).p("}") {
+		return destructured{}, false
+	}
+	open := int(f.pair[shut])
+	if open < 0 || !f.ts[open].p("{") || !declaredPattern(f, open) && !f.at(open-1).p("(") {
+		return destructured{}, false
+	}
+	d := destructured{open: open, shut: shut, srcAt: eq + 1}
+	if f.at(eq+1).k == kID {
+		path, known, end := memberPathAt(f, eq+1)
+		if known && ends(f.at(end)) {
+			d.src = append([]string{f.at(eq + 1).v}, path...)
+		}
+	}
+	for j := open + 1; j < shut; {
+		end := exprEnd2(f, j, shut)
+		switch {
+		case f.at(j).p("...") && f.at(j+1).k == kID && j+2 == end:
+			d.keys = append(d.keys, pick{name: f.at(j + 1).v, at: j + 1, rest: true})
+		case (f.at(j).k == kID || f.at(j).k == kStr) && f.at(j+1).p(":") && f.at(j+2).k == kID && j+3 == end:
+			d.keys = append(d.keys, pick{key: f.at(j).v, name: f.at(j + 2).v, at: j + 2})
+		case f.at(j).k == kID && j+1 == end:
+			d.keys = append(d.keys, pick{key: f.at(j).v, name: f.at(j).v, at: j})
+		default:
+			// a default, a nested pattern or a computed key: read nothing
+			// through it, and take nothing as known
+			d.keys = append(d.keys, pick{rest: true, at: -1})
+		}
+		j = end + 1
+	}
+	return d, true
+}
+
+// ends reports whether t ends the expression a pattern is assigned.
+func ends(t tok) bool {
+	return t.p(";") || t.p(",") || t.p(")") || t.p("}")
+}
+
+// picked is the member path a destructured name reads, and the scope the
+// pattern reads it in.
+type picked struct {
+	path []string
+	at   *unit
+}
+
+// picks records, for every name a declaration destructures from a member
+// path, the path it reads: lookups follow it as they follow a.b.k.
+func picks(f *file) {
+	for i, t := range f.ts {
+		if !t.p("=") {
+			continue
+		}
+		d, ok := destructuringAt(f, i)
+		if !ok || d.src == nil || !declaredPattern(f, d.open) {
+			continue
+		}
+		for _, k := range d.keys {
+			if k.rest || k.at < 0 {
+				continue
+			}
+			u := f.unitAt(k.at).owner(k.name)
+			if u == nil {
+				continue
+			}
+			if u.picks == nil {
+				u.picks = map[string]picked{}
+			}
+			// the source is read where the pattern is, which a var hoisted
+			// out of a block is not
+			u.picks[k.name] = picked{path: append(append([]string{}, d.src...), k.key), at: f.unitAt(i)}
+		}
+	}
+}
+
 // boundIn reports whether the token at j, in a parameter list or a
 // pattern, is a name it binds: not a member, and not a key before a colon.
 func boundIn(f *file, j int) bool {
@@ -663,6 +758,18 @@ func escapes(f *file) {
 			continue
 		}
 		path, known, end := memberPathAt(f, i)
+		if d, ok := destructuringAt(f, i-1); ok && d.src != nil && d.srcAt == i {
+			// a pattern reads the members it names: only one that holds an
+			// object gives that object away
+			for _, k := range d.keys {
+				if k.rest {
+					u.gave(t.v, imp, isImport, path, known)
+					break
+				}
+				u.gave(t.v, imp, isImport, append(slices.Clone(path), k.key), known)
+			}
+			continue
+		}
 		switch {
 		case len(path) > 0 && memberWritten(f, i):
 			u.changed(t.v, imp, isImport, path, known)
