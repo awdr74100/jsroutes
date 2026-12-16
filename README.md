@@ -155,7 +155,9 @@ Headers you give are only ever sent to the page's own site.
   Vite and Rollup, esbuild, Turbopack; lazy chunks named by a bundler's
   runtime, Next.js build manifests, React Router manifests.
 - **Frameworks:** React, Next.js, Vue, Nuxt, Angular, Svelte and
-  SvelteKit, React Router, plain pages with jQuery.
+  SvelteKit, React Router, SolidStart, Qwik, Astro islands, plain pages
+  with jQuery. Calls a framework makes on its server - loaders, server
+  functions - never reach the browser, and are not in what it reads.
 - **HTTP clients:** `fetch`, `XMLHttpRequest`, axios and redaxios, ky,
   ofetch and `$fetch`, wretch, superagent, jQuery, Angular `HttpClient`,
   openapi-fetch, RTK Query, tRPC, GraphQL
@@ -178,7 +180,7 @@ written independently of jsroutes:
 
 | Benchmark | What it is | Literal strings alone | jsroutes |
 | --- | --- | --- | --- |
-| [`realworld`](bench/realworld) | 7 front ends of one app (React, Next.js, Angular, Vue 2 & 3, Svelte), truth from their source | 33 / 72 paths | **72 / 72 paths, 112 / 114 with the right method**, 5 routes not in the API |
+| [`realworld`](bench/realworld) | 15 front ends of one app (React, Next.js, Angular with and without SSR, Vue 2 & 3, Svelte, TanStack Start, React Router 7 & 8, Nuxt 3, SolidStart, Qwik, Astro), truth from their source | 57 / 122 paths | **111 / 122 paths, 156 / 194 with the right method**, 8 routes not in the API |
 | [`clients`](bench/clients) | one module per HTTP client library, built with Vite 8 and webpack 5 | — | **36–37 / 38 with the right method** |
 | [`apps`](bench/apps) | 19 open-source apps in Docker, read from their live page, truth from their own OpenAPI documents | 1197 / 2882 paths | **1511 / 2882 paths, 839 / 3803 routes with the right method** |
 

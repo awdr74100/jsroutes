@@ -22,7 +22,7 @@ and never executes them.
 | `internal/fetch`        | Fetching a page and its scripts: scope, budget, rate, headers, private addresses. |
 | `internal/literal`      | Paths written out whole.                                                 |
 | `cmd/jsroutes`          | The command: flags, input, output.                                       |
-| `bench/realworld`       | Seven front ends of one app at pinned commits, truth from their source.  |
+| `bench/realworld`       | Fifteen front ends of one app at pinned commits, truth from their source. |
 | `bench/clients`         | One module per HTTP client library, built with Vite and webpack.         |
 | `bench/apps`            | Real open-source apps in Docker, scored against their own OpenAPI documents. |
 | `scripts/release.sh`    | Cutting a release.                                                       |
