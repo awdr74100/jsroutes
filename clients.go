@@ -88,10 +88,17 @@ func (r *resolver) clientSetAt(f *file, i int) (key string, base []string, w *ba
 		}
 	}
 	whole := f.at(k+1).p("{") && f.closing(k+1) == rhsEnd-2
-	if whole || k+2 == rhsEnd {
+	named, own := boundOptions(f, u, k, rhsEnd)
+	if whole || named >= 0 || k+2 == rhsEnd {
 		var found bool
-		if whole {
+		switch {
+		case whole:
 			base, w, found = r.objectBase(u, f, k+1)
+		case named >= 0:
+			// options bound to a name first - o = {baseUrl}, api = make(o) -
+			// read as if written in the call, one level deep, as
+			// unreadBinding looks
+			base, w, found = r.objectBase(own, f, named)
 		}
 		key := r.clientKey(f, u, i)
 		if !found {
@@ -113,6 +120,28 @@ func (r *resolver) clientSetAt(f *file, i int) (key string, base []string, w *ba
 		return "", nil, nil, ""
 	}
 	return r.clientKey(f, u, i), base, baseFormAt(u, f, k+1, end), ""
+}
+
+// boundOptions returns where the object literal starts that the call whose
+// parenthesis is at k is given by name alone - make(o), with o bound once
+// to {...} - and the unit that binds it; -1 for any other argument.
+func boundOptions(f *file, u *unit, k, rhsEnd int) (int, *unit) {
+	arg := f.at(k + 1)
+	if k+3 != rhsEnd || arg.k != kID {
+		return -1, nil
+	}
+	o := u.owner(arg.v)
+	if o == nil || o.f != f || o.bound[arg.v] != 1 {
+		return -1, nil
+	}
+	sp, ok := o.names[arg.v]
+	if !ok {
+		sp, ok = o.tally.value[arg.v] // as holdsBase reads it
+	}
+	if !ok || !f.at(sp.lo).p("{") || f.closing(sp.lo) != sp.hi-1 {
+		return -1, nil
+	}
+	return sp.lo, o
 }
 
 // baseForm records how a client's base is written when it is one literal
@@ -323,30 +352,126 @@ func (r *resolver) unreadThis(f *file, at int, names []string) bool {
 }
 
 // givenBased reports, for a field given the constructor's parameter at i
-// - an injected client - whether a new C(...) of the class in the scripts
-// passes a client with a base, or one the reader cannot follow: read with
-// no instance, the request could go to any of them. A class the scripts
-// never make, as a framework makes services, is given a client with none.
+// - an injected client - whether the request, read with no instance, could
+// go through clients of different bases, or one the reader cannot follow.
 func (r *resolver) givenBased(cf *file, c *class, i int) bool {
+	_, ok := r.agreedClient(cf, c, i)
+	return !ok
+}
+
+// agreedClient is the base of the client a field given the constructor's
+// parameter at i holds, read with no instance: whatever instance a method
+// is called on, its field holds what some new C(...) of the class in the
+// scripts passed, so where they all pass clients of one base - or the
+// scripts make none, as a framework makes services, with no base - that is
+// the base. ok is false where they differ or one cannot be read.
+func (r *resolver) agreedClient(cf *file, c *class, i int) (base []string, ok bool) {
 	ctor := ctorUnit(cf, i, c)
 	if ctor == nil {
-		return false
+		return nil, true
 	}
 	k := slices.Index(ctor.def.params, cf.at(i).v)
 	if k < 0 || cf.unitAt(i).owner(cf.at(i).v) != ctor {
-		return false
+		return nil, true
 	}
+	first := true
 	for _, at := range r.newCalls(cf)[c.lo] {
 		in := &instance{f: cf, u: cf.unitAt(at), at: at, cf: cf, cls: c.lo}
-		a, ok := r.ctorArg(in, k)
-		if !ok {
-			continue // nothing passed: no client
+		var b []string
+		if a, passed := r.ctorArg(in, k); passed {
+			var known bool
+			if b, known = r.clientOf(cf, a, nil, nil, 0); !known {
+				return nil, false
+			}
 		}
-		if base, known := r.clientOf(cf, a, nil, nil, 0); !known || base != nil {
-			return true
+		if first {
+			base, first = b, false
+		} else if !slices.Equal(base, b) {
+			return nil, false
 		}
 	}
-	return false
+	return base, true
+}
+
+// handedIn reports whether the argument at a is a parameter of a named
+// function that no call the reader can follow passes arguments to - no
+// name(...), x.name(...) or name.call(...): only the framework calls it,
+// through apply or as a value it was handed - such as a plugin's
+// install(app, {http}). Like a class the scripts never make, as a
+// framework makes services, it is handed a client with no base the
+// scripts show. A callback has no name, and is no such function.
+func (r *resolver) handedIn(f *file, a span) bool {
+	if a.hi != a.lo+1 || f.at(a.lo).k != kID {
+		return false
+	}
+	name := f.at(a.lo).v
+	o := f.unitAt(a.lo).owner(name)
+	if o == nil || !o.fn || !slices.Contains(o.def.bound(), name) {
+		return false
+	}
+	fn, ok := definedName(f, o.def.at)
+	return ok && r.callsOf(fn) == 0
+}
+
+// definedName is the name a function whose parameters start at at is
+// defined under: a method (name(...) {), a function declaration or
+// expression (function name(...)), or a member given a function
+// (name: function(...)).
+func definedName(f *file, at int) (string, bool) {
+	if !f.at(at).p("(") {
+		return "", false
+	}
+	switch j := at - 1; {
+	case f.at(j).id("function") && f.at(j-1).p(":") && f.at(j-2).k == kID:
+		return f.at(j - 2).v, true
+	case f.at(j).k == kID && f.at(j-1).id("function"):
+		return f.at(j).v, true
+	case f.at(j).k == kID && !f.at(j).id("function") && f.at(f.closing(at)+1).p("{") && !f.at(j-1).p("."):
+		return f.at(j).v, true
+	}
+	return "", false
+}
+
+// callsOf is how many calls across the scripts pass arguments the reader
+// can follow to a function of this name - name(...), x.name(...),
+// name.call(...) - other than where one is defined: counted once, for
+// every name.
+func (r *resolver) callsOf(name string) int {
+	if r.mentions == nil {
+		r.mentions = map[string]int{}
+		for _, f := range r.files {
+			for j, t := range f.ts {
+				if t.k != kID {
+					continue
+				}
+				switch next := f.at(j + 1); {
+				case next.p("("):
+					if n, ok := definedName(f, j+1); ok && n == t.v {
+						continue // name(...) {, function name(...)
+					}
+				case next.p(".") && f.at(j+2).id("call") && f.at(j+3).p("("):
+				default:
+					continue // a value, a read, or apply's arguments the reader cannot follow
+				}
+				r.mentions[t.v]++
+			}
+		}
+	}
+	return r.mentions[name]
+}
+
+// injectedBase is agreedClient for this.X read at i with no instance,
+// where X is a field the class's constructor gives its parameter whole.
+func (r *resolver) injectedBase(f *file, at int, names []string) ([]string, bool) {
+	c := f.top.classAt(at)
+	if c == nil || len(names) != 2 {
+		return nil, false
+	}
+	sp, ok := c.fields[names[1]]
+	if !ok || sp.hi != sp.lo+1 || f.at(sp.lo).k != kID {
+		return nil, false
+	}
+	return r.agreedClient(f, c, sp.lo)
 }
 
 // newCalls returns, by class, where f makes an instance of each class it
@@ -664,21 +789,10 @@ func (r *resolver) interceptorBase(f *file, i int) (string, []string) {
 		return "", nil
 	}
 	recv := names[:n-3]
-	body := j + 1
-	if f.at(body).p("(") && f.at(body+1).id("function") {
-		body++ // use((function(e){...})), as a bundle writes it
-	}
-	var param string
-	switch {
-	case f.at(body).k == kID && f.at(body+1).p("=>"):
-		param = f.at(body).v
-	case f.at(body).p("(") && f.at(body+1).k == kID && f.at(body+2).p(")") && f.at(body+3).p("=>"),
-		f.at(body).id("function") && f.at(body+1).p("(") && f.at(body+2).k == kID && f.at(body+3).p(")"):
-		param = f.at(body + 1 + b2i(f.at(body).id("function"))).v
-	default:
+	body, fn, param, ok := interceptorHandler(f, j)
+	if !ok {
 		return "", nil
 	}
-	fn := functionBody(f, body)
 	end := f.closing(j)
 	key := r.receiver(f.unitAt(i), recv, i)
 	for k := body; k < end; k++ {
@@ -705,6 +819,57 @@ func (r *resolver) interceptorBase(f *file, i int) (string, []string) {
 		}
 	}
 	return "", nil
+}
+
+// interceptorHandler reads the function handed to use( at j: where it
+// starts, where its body opens and the name of its config parameter.
+func interceptorHandler(f *file, j int) (body, fn int, param string, ok bool) {
+	body = j + 1
+	if f.at(body).p("(") && f.at(body+1).id("function") {
+		body++ // use((function(e){...})), as a bundle writes it
+	}
+	switch {
+	case f.at(body).k == kID && f.at(body+1).p("=>"):
+		param = f.at(body).v
+	case f.at(body).p("(") && f.at(body+1).k == kID && f.at(body+2).p(")") && f.at(body+3).p("=>"),
+		f.at(body).id("function") && f.at(body+1).p("(") && f.at(body+2).k == kID && f.at(body+3).p(")"):
+		param = f.at(body + 1 + b2i(f.at(body).id("function"))).v
+	default:
+		return 0, 0, "", false
+	}
+	return body, functionBody(f, body), param, true
+}
+
+// interceptorWrites reports whether interceptors... at i changes the
+// address of what a client sends: a request interceptor that sets a base,
+// the url or the method, as interceptorBase reads them, or one whose
+// function cannot be read. A response interceptor, and one that only adds
+// a header, change no address.
+func interceptorWrites(f *file, i int) bool {
+	names, j := memberPath(f, i)
+	if len(names) != 3 || names[2] != "use" || !f.at(j).p("(") {
+		return true
+	}
+	if names[1] == "response" {
+		return false
+	}
+	if names[1] != "request" {
+		return true
+	}
+	body, fn, param, ok := interceptorHandler(f, j)
+	if !ok {
+		return true
+	}
+	address := func(k string) bool { return baseKeys[k] || k == "url" || k == "method" }
+	for k, end := body, f.closing(j); k < end; k++ {
+		if prop, _, ok := configWrite(f, k, param); ok && address(prop) {
+			return true
+		}
+		if f.at(k).p("{") && objectOpen(f, k) && configObject(f, k, fn, param) && slices.ContainsFunc(objectKeys(f, k), address) {
+			return true
+		}
+	}
+	return false
 }
 
 // configWrite reads a write to the interceptor's config at k: c.name = or
@@ -1170,7 +1335,13 @@ func (r *resolver) baseAt(clients map[string][]string, f *file, u *unit, i int) 
 		return "", nil
 	}
 	key := r.clientKeyOf(u, names, start)
-	return key, clients[key]
+	if b := clients[key]; b != nil || names[0] != "this" || r.inst != nil {
+		return key, b
+	}
+	if base, ok := r.injectedBase(f, start, names); ok && base != nil {
+		return key, base // read with no instance: the base every new C(...) gives it
+	}
+	return key, nil
 }
 
 // ownBaseUnread reports whether a request names a base of its own whose

@@ -111,6 +111,21 @@ func TestResolve_Linear(t *testing.T) {
 		{"many compiled classes", seq(4000, func(i int) string {
 			return fmt.Sprintf(`var S%d=function(){function t(h){this.http=h,this.url="/api/e%d"}return t.prototype.get=function(){return this.http.get(this.url)},t}();`, i, i)
 		}), 0},
+		// functions whose return passes calls to themselves as arguments -
+		// a type checker's recursive walk: each call read as deep as its
+		// caller, a function read while it is being read unknown
+		{"functions returning calls to themselves", `const B="/api";function j(a,b){return a+b}` +
+			seq(300, func(i int) string {
+				return fmt.Sprintf(`function r%d(e){return e.k?j(r%d(e.a),r%d(e.b)):r%d(e.c)}`, i, i, i, (i+1)%300)
+			}) + `fetch(B+"/x"+r0(q));`, 0},
+		// a method chosen by ternaries nested without end, written in the
+		// request's options and in a wrapper's
+		{"ternaries choosing a method", `fetch("/api/users/list",{method:` + strings.Repeat(`c?"GET":`, 20000) + `"POST"});` +
+			`function w(u,m){return fetch(u,{method:m})}w("/api/orders/list",` + strings.Repeat(`c?"PUT":`, 20000) + `"PATCH")`, 0},
+		{"mutually recursive helpers", `const B="/api";` +
+			seq(300, func(i int) string {
+				return fmt.Sprintf(`function m%d(e){return m%d(e)+m%d(e+"/s")}`, i, (i+1)%300, (i+7)%300)
+			}) + `fetch(B+m0("/x"));`, 0},
 		{"helpers calling helpers", `const h0=(a,...t)=>[a,...t].join("/");` +
 			seq(3000, func(i int) string { return fmt.Sprintf(`const h%d=(a,b)=>h%d(a,b,b);`, i+1, i) }) + `axios.get(h3000("/api",id));`, 0},
 		// fields written through aliases of this in callbacks, constructors
@@ -188,5 +203,69 @@ func TestResolve_FieldsOfTheirOwnClass(t *testing.T) {
 	got, _ := run(t, `a.js: class A{b="/api";m(){class C{n(){this.b=q()}};return this.h.get(this.b+"/users")}}`)
 	if !slices.Equal(got, []string{"GET /api/users"}) {
 		t.Errorf("got %q", got)
+	}
+}
+
+// TestResolve_SelfCallsEnd reads functions that call themselves - through
+// their own arguments, each other, an object's method, or instances made of
+// each other's fields - and finishes, printing nothing it does not know. A
+// stack that grew without bound killed the process on a real bundle.
+func TestResolve_SelfCallsEnd(t *testing.T) {
+	for _, c := range []struct {
+		name, src string
+		want      []string
+	}{
+		{"a call to itself as an argument", `function lf(a,b){return a+b}function lh(e){return e.k?lf(lh(e.o),lh(e.i)):e}fetch("/api/x"+lh(q))`, nil},
+		{"two functions calling each other", `function f(e){return g(e)}function g(e){return f(e)}fetch("/api"+f(1))`, nil},
+		{"a method calling itself", `const o={m(e){return this.m(e)+"/x"}};fetch("/api"+o.m(1))`, nil},
+		{"instances made of each other's fields", `class C{constructor(e){this.b=e}get(u){return fetch(this.b+u)}}const a=new C(b.b+"/x");const b=new C(a.b+"/y");a.get("/users/list");b.get("/orders/list")`, nil},
+		{"an instance made of its own field", `class C{constructor(e){this.b=e}get(u){return fetch(this.b+u)}}const a=new C(a.b);a.get("/users/list")`, nil},
+		{"a constructor that makes another of itself", `class C{constructor(e){this.b=e;this.c=new C(this.b)}get(u){return fetch(this.b+u)}}const a=new C("/api");a.get("/users/list")`, []string{"GET /api/users/list"}},
+		{"a helper that does not call itself", `function lf(a,b){return a+"/"+b}function lh(e){return lf("/api",e)}fetch(lh("users"))`, []string{"GET /api/users"}},
+	} {
+		got, _ := run(t, "a.js: "+c.src)
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// TestResolve_UnknownJoinedInFront: a base read where the code cannot see
+// it, joined in front of a path, is the path's base - unknown, so the route
+// is left out; a known one is joined; a parameter in front is a part of the
+// path a call fills.
+func TestResolve_UnknownJoinedInFront(t *testing.T) {
+	join := "const r=(...e)=>[``,...e].join(`/`).replace(/\\/+/g,`/`);"
+	for _, c := range []struct {
+		name, src string
+		want      []string
+	}{
+		{"read from the page", join + "const a=document.querySelector(`meta`)?.content;const p=(e,t=a)=>r(t,e);fetch(p(`api/admin/feedback`))", nil},
+		{"known", join + "const a=`base`;const p=(e,t=a)=>r(t,e);fetch(p(`api/admin/feedback`))", []string{"GET /base/api/admin/feedback"}},
+		{"a parameter in front", join + "const p=(n,e)=>r(n,e);function load(t){return fetch(p(t,`items/list`))}load(x)", nil},
+	} {
+		got, _ := run(t, "a.js: "+c.src)
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// TestResolver_NestingBound holds the bound every recursive evaluator
+// shares: what enters leaves, so a full read ends where it began, and at
+// the bound nothing more is evaluated - a value is unknown rather than a
+// stack grown past its limit, which would end the process.
+func TestResolver_NestingBound(t *testing.T) {
+	f := newFile("a.js", lex(`"/api/users/list"`, MaxTokens))
+	r := &resolver{ctx: t.Context(), memo: map[memoKey][]string{}, busy: map[memoKey]bool{}}
+	if v := r.expression(f.top, f, 0, len(f.ts), 0, 0); !slices.Equal(v, []string{"/api/users/list"}) {
+		t.Fatalf("below the bound: %q", v)
+	}
+	if r.nest != 0 {
+		t.Errorf("%d evaluations still counted after one ended", r.nest)
+	}
+	r.nest = maxNesting
+	if v := r.expression(f.top, f, 0, len(f.ts), 0, 0); v != nil {
+		t.Errorf("at the bound: %q", v)
 	}
 }

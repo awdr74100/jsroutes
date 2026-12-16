@@ -69,6 +69,11 @@ func TestResolve(t *testing.T) {
 		{"another binding of defaulted options makes them unknown", []string{"a.js: function w(u,o){o=o||{};[o]=list;return fetch(u,o)}w('/api/a/list',{method:'PUT'})"}, []string{"/api/a/list"}},
 		{"a verb imported from a module read but not sending there", []string{`a.js: export function post(u){queue.push(u)}`, `b.js: import{post}from"./a.js";post("/users/list")`}, nil},
 		{"a call that fills a function with a base is no request of its own", []string{`a.js: const w=(u,o)=>fetch("/api"+u,o);const h=()=>{w("/users/list",{method:"post"})};document.addEventListener("click",h);w("/users/"+id,{method:"post"})`}, []string{"POST /api/users/list", "POST /api/users/{x}"}},
+		// unknown values with nothing of a name between them are one value,
+		// as one unknown is; known text before an unknown last part is not
+		{"unknown values joined in a last segment", []string{"a.js: fetch(\"/apis/storage/\"+a+b);fetch(`/apis/items/${a}:${b}`);fetch(`/apis/files/${a}.${b}`)"}, []string{"GET /apis/files/{x}", "GET /apis/items/{x}", "GET /apis/storage/{x}"}},
+		{"an instance field of unknown values joined", []string{"a.js: const u=`/apis/user-storage`;function g(e){return fetch(u+e.url,{method:e.method})}class h{constructor(e){this.n=`${e}:${this.k}`}f(){return g({url:`/${this.n}`,method:\"GET\"})}}"}, []string{"GET /apis/user-storage/{x}"}},
+		{"known text before an unknown last part", []string{"a.js: fetch(\"/apis/items/x\"+a+\":\"+b);fetch(\"/apis/items/\"+a+\"1\"+b);fetch(`/${a}${b}`)"}, nil},
 		{"a parameter and an extension in a segment", []string{"a.js: class S{get(id){return fetch(`/currencies/${id}.json`).then(r=>r.json())}}"}, []string{"GET /currencies/{x}.json"}},
 		{"a parameter and other text in a segment is not read", []string{"a.js: function a(p){return fetch('/api/users'+p)}function b(p){return fetch(`/xl/comments${p}.xml`)}"}, nil},
 		{"a host that runs into an unknown", []string{"a.js: const p=x?'next':`v${V.major}`;fetch(`https://${p}.angular.dev`+'/errors/list');fetch(`https://api${n}.example.com/v1/items`)"}, []string{"GET https://next.angular.dev/errors/list"}},
@@ -446,6 +451,7 @@ func FuzzResolve(f *testing.F) {
 	for _, s := range []string{
 		`const b="/api";fetch(b+"/x")`, "class S{b=`/a`;g(i){return this.h.get(`${this.b}/${i}`)}}",
 		`import{a as b}from"./x.js";export{c as d}`, `x({1:(e,t,n)=>{n.d(t,{A:()=>r});var r="/q"}})`,
+		`function lf(a,b){return a+b}function lh(e){return e.k?lf(lh(e.o),lh(e.i)):e}fetch("/api/x"+lh(q))`,
 	} {
 		f.Add(s)
 	}

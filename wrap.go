@@ -908,9 +908,10 @@ func (r *resolver) spreadChoice(at *unit, f *file, in span, pos int, vals []stri
 // methodChoice evaluates a method's value: each branch of a choice, and
 // undefined, void 0 or null as no method, which sends GET.
 func (r *resolver) methodChoice(u *unit, f *file, s, e, at int) []string {
-	if s >= e {
+	if s >= e || !r.enter() {
 		return nil
 	}
+	defer r.leave()
 	ts := f.ts
 	if q := topLevel(ts, s, e, "?"); q >= 0 {
 		c := topLevel(ts, q+1, e, ":")
@@ -1186,6 +1187,14 @@ func (r *resolver) withInstance(k fnKey, read func()) {
 func (r *resolver) instanceField(f *file, i int) (base []string, known, applies bool) {
 	in := r.inst
 	if in == nil {
+		// no instance: an injected client has the base every new C(...)
+		// in the scripts agrees on
+		names, at := clientAt(f, i)
+		if len(names) == 2 && names[0] == "this" {
+			if b, ok := r.injectedBase(f, at, names); ok && b != nil {
+				return b, true, true
+			}
+		}
 		return nil, false, false
 	}
 	names, _ := clientAt(f, i)
@@ -1313,6 +1322,9 @@ func (r *resolver) clientOf(f *file, sp span, in *instance, ctor *unit, depth in
 			}
 			return r.clientOf(in.f, a, nil, nil, depth+1)
 		}
+		if r.handedIn(f, sp) {
+			return nil, true // handed in by the framework: a client with no base the scripts show
+		}
 		return r.namedClient(f, sp.lo, name, depth)
 	}
 	if f.at(sp.hi - 1).p(")") {
@@ -1337,6 +1349,10 @@ func (r *resolver) ctorParam(in *instance, ctor *unit, f *file, i int, name stri
 
 // namedClient reads the client a name holds where it is used at i.
 func (r *resolver) namedClient(f *file, i int, name string, depth int) ([]string, bool) {
+	if !r.enter() {
+		return nil, false // too deep to know: unknown, so nothing is printed without it
+	}
+	defer r.leave()
 	u := f.unitAt(i)
 	o := u.owner(name)
 	if o == nil {
@@ -1684,9 +1700,10 @@ func cutDot(s string) (string, string) {
 // fill substitutes a call's arguments into the function's requests and
 // into the calls it makes in turn.
 func (r *resolver) fill(fns map[fnKey]*fn, g *fn, in given, emit func(*file, int, string, string, []string), filled map[*file]map[int]bool, depth int) {
-	if depth >= maxCalls || r.over() {
+	if depth >= maxCalls || r.over() || !r.enter() {
 		return
 	}
+	defer r.leave()
 	// a function sends the same requests for the same arguments, so read
 	// it again only to go deeper than before. A nested function also reads
 	// its enclosing function's parameters, so it is read for every call.

@@ -489,19 +489,28 @@ func fieldAt(f *file, i, lo, hi int, count map[string]int, given map[string]span
 }
 
 // deepWrite reports whether a member reached at j - this.X at j-2 - is
-// reached further and changed there, or its interceptors used: X.Y = v,
-// X.Y.Z..., X[k] = v. A method called on it (X.get(...)) changes nothing.
+// reached further and changed there: X.Y = v, X.Y.Z = v, X[k] = v, or a
+// request interceptor that changes the address (interceptorWrites). Read
+// further or called - new URL(X.defaults.baseURL), X.get(...),
+// X.interceptors.response.use(...) - it changes nothing.
 func deepWrite(f *file, j int) bool {
-	switch t := f.at(j); {
-	case t.p("["):
-		e := f.closing(j)
-		next := f.at(e + 1)
-		return next.k == kP && (assigns[next.v] || next.v == "++" || next.v == "--")
-	case (t.p(".") || t.p("?.")) && f.at(j+1).k == kID:
-		after := f.at(j + 2)
-		return after.k == kP && (assigns[after.v] || after.v == "++" || after.v == "--" || after.v == "." || after.v == "?." || after.v == "[")
+	if (f.at(j).p(".") || f.at(j).p("?.")) && f.at(j+1).id("interceptors") {
+		return interceptorWrites(f, j+1)
 	}
-	return false
+	k := j
+	for {
+		switch t := f.at(k); {
+		case (t.p(".") || t.p("?.")) && f.at(k+1).k == kID:
+			k += 2
+			continue
+		case t.p("[") && f.closing(k) > k:
+			k = f.closing(k) + 1
+			continue
+		}
+		break
+	}
+	next := f.at(k)
+	return k > j && next.k == kP && (assigns[next.v] || next.v == "++" || next.v == "--")
 }
 
 // aliasWrites takes back the fields a class writes through an alias of

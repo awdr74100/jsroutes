@@ -56,7 +56,29 @@ func TestResolve_Clients(t *testing.T) {
 		{"options copied onto this, not read", []string{"a.js: class C{baseUrl=`https://api.test`;constructor(e={}){Object.assign(this,e)}get(u){return fetch(`${this.baseUrl}${u}`)}}const a=new C(window.CFG);a.get(\"/users/list\")"}, nil},
 		// read with no instance
 		{"a superclass's client made from a parameter", []string{`a.js: class A{constructor(e){this.http=axios.create({baseURL:e})}}class B extends A{constructor(x){super(x)}list(){return this.http.get("/orders/list")}}const b=new B("https://b.test");b.list()`}, nil},
-		{"an injected client, an instance given one with a base", []string{`a.js: const http=axios.create({baseURL:"/api"});class C{constructor(h){this.http=h}list(){return this.http.get("/users/list")}}const a=new C(http);a.list()`}, nil},
+		{"an injected client, an instance given one with a base", []string{`a.js: const http=axios.create({baseURL:"/api"});class C{constructor(h){this.http=h}list(){return this.http.get("/users/list")}}const a=new C(http);a.list()`}, []string{"GET /api/users/list"}},
+		// read with no instance - a service on a framework's prototype - the
+		// field holds what some new C(...) passed: one base if they agree
+		{"an injected client every construction gives one base", []string{`a.js: function z(e,t,r){return t in e?Object.defineProperty(e,t,{value:r}):e[t]=r,e}const a=axios.create({baseURL:"/api"});const L="/v1/books";class B{constructor(e){z(this,"http",void 0),this.http=e}get(e){return this.http.get(` + "`${L}/${e}`" + `)}}const s={install(e){e.prototype.$books=new B(a)}}`}, []string{"GET /api/v1/books/{x}"}},
+		{"an injected client constructions give two bases", []string{`a.js: const a=axios.create({baseURL:"/api"});const b=axios.create({baseURL:"/other"});class B{constructor(e){this.http=e}get(e){return this.http.get("/v1/books/"+e)}}const s={install(e){e.prototype.$x=new B(a);e.prototype.$y=new B(b)}}`}, nil},
+		{"an injected client a construction gives unread", []string{`a.js: class B{constructor(e){this.http=e}get(e){return this.http.get("/v1/books/"+e)}}const s={install(e){e.prototype.$x=new B(axios.create(window.cfg))}}`}, nil},
+		// a field's object read further, or called, changes nothing of its
+		// address; an interceptor that sets a base, the url or the method,
+		// or one that cannot be read, does
+		{"a field read further, not written", []string{`a.js: class C{constructor(e){this.i=axios.create({baseURL:e}),this.s()}s(){return new URL(this.i.defaults.baseURL,location.origin)}get(e){return this.i.get(e)}}const a=new C("/api");a.get("/users/list")`}, []string{"GET /api/users/list"}},
+		{"a field's interceptor that adds a header", []string{`a.js: class C{constructor(e){this.i=axios.create({baseURL:e}),this.s()}s(){this.i.interceptors.request.use(e=>{const t=localStorage.getItem("t");return t&&(e.headers.Authorization="Bearer "+t),e})}get(e){return this.i.get(e)}}const a=new C("/api");a.get("/users/list")`}, []string{"GET /api/users/list"}},
+		{"a field's response interceptor", []string{`a.js: class C{constructor(e){this.i=axios.create({baseURL:e}),this.s()}s(){this.i.interceptors.response.use(e=>e,e=>Promise.reject(e))}get(e){return this.i.get(e)}}const a=new C("/api");a.get("/users/list")`}, []string{"GET /api/users/list"}},
+		{"a field's interceptor that sets a base", []string{`a.js: class C{constructor(e){this.i=axios.create({baseURL:e}),this.s()}s(){this.i.interceptors.request.use(e=>(e.baseURL=cfg.url,e))}get(e){return this.i.get(e)}}const a=new C("/api");a.get("/users/list")`}, nil},
+		{"a field's interceptor that rewrites the url", []string{`a.js: class C{constructor(e){this.i=axios.create({baseURL:e}),this.s()}s(){this.i.interceptors.request.use(e=>(e.url=sign(e.url),e))}get(e){return this.i.get(e)}}const a=new C("/api");a.get("/users/list")`}, nil},
+		{"a field's interceptor that returns a base", []string{`a.js: class C{constructor(e){this.i=axios.create({baseURL:e}),this.s()}s(){this.i.interceptors.request.use(e=>({...e,baseURL:cfg.url}))}get(e){return this.i.get(e)}}const a=new C("/api");a.get("/users/list")`}, nil},
+		{"a field's interceptor not written out", []string{`a.js: class C{constructor(e){this.i=axios.create({baseURL:e}),this.s()}s(){this.i.interceptors.request.use(h)}get(e){return this.i.get(e)}}const a=new C("/api");a.get("/users/list")`}, nil},
+		{"a field's defaults written", []string{`a.js: class C{constructor(e){this.i=axios.create({baseURL:e}),this.s()}s(){this.i.defaults.baseURL=cfg.url}get(e){return this.i.get(e)}}const a=new C("/api");a.get("/users/list")`}, nil},
+		{"a field's defaults written deeper", []string{`a.js: class C{constructor(e){this.i=axios.create({baseURL:e}),this.s()}s(){this.i.defaults.headers.common.baseURL=cfg.url}get(e){return this.i.get(e)}}const a=new C("/api");a.get("/users/list")`}, nil},
+		// options bound to a name first, read as if written in the call
+		{"a client given its options by name", []string{`a.js: const o={headers:{},baseUrl:"/api"},s=t(o);function f(e){return s.fetchText("/trash/empty",{...e,method:"POST"})}`}, []string{"POST /api/trash/empty"}},
+		{"a client given options by name with an unknown base", []string{`a.js: const o={baseURL:cfg.url},s=axios.create(o);s.get("/users/list")`}, nil},
+		{"a client given options by name a spread follows", []string{`a.js: const o={baseURL:"/api",...cfg},s=axios.create(o);s.get("/users/list")`}, nil},
+		{"a client given options by name with no base", []string{`a.js: const o={timeout:1},s=axios.create(o);s.get("/users/list")`}, []string{"GET /users/list"}},
 		{"an injected client, an instance given one with none", []string{`a.js: class C{constructor(h){this.http=h}list(){return this.http.get("/users/list")}}const a=new C(axios);a.list()`}, []string{"GET /users/list"}},
 		{"an injected client, as frameworks hand one in", []string{`a.js: class S{constructor(h){this.http=h}list(){return this.http.get("/api/owners")}}`}, []string{"GET /api/owners"}},
 		{"an instance a member of an object holds", []string{`a.js: class C{constructor(e){this.b=e}get(e){return fetch(this.b+e)}}const m={x:new C("https://x.test")};m.x.get("/orders/list")`}, nil},

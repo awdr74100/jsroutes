@@ -119,6 +119,7 @@ func Resolve(ctx context.Context, scripts []Script, resolve func(from, spec stri
 			files = append(files, f)
 		}
 	}
+	r.files = files
 	r.aliases()
 	r.spread()
 	return r.routes(files)
@@ -1333,6 +1334,9 @@ func shape(value string) string {
 	if len(value) > maxRoute {
 		return "" // no address is this long: a blob or a bundle's text
 	}
+	if unknownFirst(value) {
+		return "" // a base the code does not show, joined in front: ["", base, path].join("/")
+	}
 	v, ok := plainValue(value)
 	if !ok {
 		return ""
@@ -1385,6 +1389,19 @@ func shape(value string) string {
 	return host + p
 }
 
+// unknownFirst reports whether the path of value starts with a segment that
+// is wholly an unknown value - not a parameter, which is a part of the path
+// a call fills, but a value the code read from where it cannot be seen.
+// Written in front of the path, it is the path's base.
+func unknownFirst(value string) bool {
+	value, _, _ = strings.Cut(value, "?")
+	if m := hostPart.FindStringSubmatch(value); m != nil {
+		value = m[2]
+	}
+	rest, ok := strings.CutPrefix(value, "/"+unknown)
+	return ok && (rest == "" || rest[0] == '/')
+}
+
 // plainValue drops the query and fragment, which are not part of the path
 // whatever they hold. A parameter that no call made known becomes the
 // plain unknown where it fills a whole segment, or where it names a file
@@ -1430,6 +1447,11 @@ func segments(v string) ([]string, bool) {
 		case s == unknown:
 			out = append(out, "{x}")
 			continue
+		case strings.Contains(s, unknown) && !wordIn(strings.ReplaceAll(s, unknown, "")):
+			// unknown values and nothing of a name between them - ${a}${b},
+			// ${a}:${b} - are one value, as one unknown is
+			out = append(out, "{x}")
+			continue
 		case strings.Contains(s, unknown):
 			if strings.HasSuffix(s, unknown) && last(v, s) {
 				// known text, then an unknown part that could continue
@@ -1462,6 +1484,12 @@ func segments(v string) ([]string, bool) {
 		out = append(out, s)
 	}
 	return out, true
+}
+
+// wordIn reports whether s holds a letter or a digit: text that names
+// something, not only punctuation between values.
+func wordIn(s string) bool {
+	return strings.IndexFunc(s, func(c rune) bool { return unicode.IsLetter(c) || unicode.IsDigit(c) }) >= 0
 }
 
 // asset matches a file a page loads to render itself, such as an image,

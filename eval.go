@@ -12,7 +12,13 @@ import (
 // how many values an expression has and how long a concatenation is, so
 // each is capped to keep the running time bounded.
 const (
-	maxDepth   = 24 // steps through names, fields, imports and scopes; cycles are caught separately
+	maxDepth = 24 // steps through names, fields, imports and scopes; cycles are caught separately
+	// maxNesting bounds how many evaluations are under way one inside
+	// another, whatever path led there. Each path has its own bound, but
+	// a path that restarts its count - a call's argument, a fill, a field -
+	// could nest without end, and a stack that outgrows its limit kills
+	// the process: past this, a value is unknown.
+	maxNesting = 1000
 	maxAlts    = 4  // values one expression may have
 	maxChain   = 64 // operands of one concatenation
 	maxCondLen = 24 // tokens of a condition whose two branches are both taken
@@ -77,6 +83,7 @@ type node struct {
 // resolver indexes every unit of the scripts by key and caches the value
 // of each name, so a name used a thousand times is evaluated once.
 type resolver struct {
+	reading        map[*unit]bool         // functions whose returned value is being read: a call to one again is unknown
 	fed            map[*file]map[int]bool // call arguments that filled a function's routes, by file and start
 	sends          map[classKey]bool      // whether a class's code sends a request, read once
 	ctx            context.Context
@@ -85,7 +92,10 @@ type resolver struct {
 	memo           map[memoKey][]string
 	busy           map[memoKey]bool
 	steps          int
-	done           bool                                 // ctx was found done
+	done           bool // ctx was found done
+	nest           int  // evaluations under way, one inside another
+	files          []*file
+	mentions       map[string]int                       // how often each name is written, across the files
 	fills          int                                  // functions filled in for the call being followed
 	filled         map[fillKey]int                      // how many calls deep each function was read with its arguments
 	fillsLeft      int                                  // calls still to follow, in total
@@ -561,9 +571,10 @@ func (r *resolver) exported(mod, name string, rest []string, depth int) []string
 // a variable it was not given; or c ? A : B, with both branches taken.
 func (r *resolver) expression(u *unit, f *file, s, e, at, depth int) []string {
 	ts := f.ts
-	if s >= e || depth > maxDepth || r.over() {
+	if s >= e || depth > maxDepth || r.over() || !r.enter() {
 		return nil
 	}
+	defer r.leave()
 	if q := topLevel(ts, s, e, "?"); q >= 0 {
 		c := topLevel(ts, q+1, e, ":")
 		if c < 0 || q-s > maxCondLen {
@@ -824,9 +835,10 @@ func followed(f *file, i int) bool {
 // is a single returned expression: () => `/api/pets` or
 // function(){ return x }. Its parameters are unknown.
 func (r *resolver) returned(u *unit, n node, depth int) []string {
-	if depth > maxDepth || r.over() {
+	if depth > maxDepth || r.over() || !r.enter() {
 		return nil
 	}
+	defer r.leave()
 	name := n.names[0]
 	o := u.owner(name)
 	if o == nil || o.bound[name] != 1 {
@@ -859,6 +871,16 @@ func (r *resolver) returned(u *unit, n node, depth int) []string {
 		start = s.def.at
 	}
 	if s, ok := f.functions().at[start]; ok {
+		if r.reading[s] {
+			// a function whose value is read while reading it - it calls
+			// itself, directly or through others: what it returns is unknown
+			return nil
+		}
+		if r.reading == nil {
+			r.reading = map[*unit]bool{}
+		}
+		r.reading[s] = true
+		defer delete(r.reading, s)
 		lo, hi := s.def.lo, s.def.hi
 		if !s.def.expr {
 			// { return x }: nothing after a return runs
@@ -905,7 +927,9 @@ func (r *resolver) callArgs(u *unit, n node, s *unit, depth int) map[string][]st
 		switch d, ok := s.def.defaults[p]; {
 		case p == "":
 		case i < len(args):
-			if v := r.expression(u, f, args[i].lo, args[i].hi, args[i].lo, 0); v != nil {
+			// as deep as the call: an argument that is itself a call is a
+			// step further down the same chain
+			if v := r.expression(u, f, args[i].lo, args[i].hi, args[i].lo, depth+1); v != nil {
 				vals[p] = v
 			}
 		case ok && depth < maxDepth:
@@ -922,7 +946,7 @@ func (r *resolver) callArgs(u *unit, n node, s *unit, depth int) map[string][]st
 		vals[restKey(s.def.rest)] = []string{strconv.Itoa(max(len(args)-first, 0))}
 		for i := max(first, 0); i < len(args); i++ {
 			// each value it got, for an array that spreads it
-			if v := r.expression(u, f, args[i].lo, args[i].hi, args[i].lo, 0); v != nil {
+			if v := r.expression(u, f, args[i].lo, args[i].hi, args[i].lo, depth+1); v != nil {
 				vals[restKey(s.def.rest)+"\x00"+strconv.Itoa(i-first)] = v
 			}
 		}
@@ -1258,9 +1282,10 @@ func product(a, b []string) []string {
 // path follows it, written or evaluated: a host followed by a path is the
 // path.
 func (r *resolver) evaluate(u *unit, nodes []node, at, depth int, strict bool) ([]string, int) {
-	if len(nodes) == 0 || depth > maxDepth || r.over() {
+	if len(nodes) == 0 || depth > maxDepth || r.over() || !r.enter() {
 		return nil, 0
 	}
+	defer r.leave()
 	vals := make([][]string, len(nodes))
 	names := make([]int, len(nodes))
 	for i, n := range nodes {
@@ -1303,6 +1328,18 @@ func (r *resolver) evaluate(u *unit, nodes []node, at, depth int, strict bool) (
 	}
 	return outs, used
 }
+
+// enter counts an evaluation that starts inside those under way, and
+// reports false, starting none, past maxNesting. Each that enters leaves.
+func (r *resolver) enter() bool {
+	if r.nest >= maxNesting {
+		return false
+	}
+	r.nest++
+	return true
+}
+
+func (r *resolver) leave() { r.nest-- }
 
 // over reports whether ctx is done. It is called often, so it checks ctx
 // only once every 4096 calls, and stays true once it is.
