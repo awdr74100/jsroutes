@@ -10,7 +10,7 @@
     "openapi-fetch": "0.17.0",
     "redaxios": "0.5.1",
     "superagent": "10.4.2",
-    "wretch": "3.1.0"
+    "wretch": "3.1.1"
   },
   "devDependencies": {
     "vite": "8.4.4",
