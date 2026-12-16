@@ -162,21 +162,31 @@ func readAll(ctx context.Context, scripts []Script, resolve func(from, spec stri
 // its imports and exports, and the writes that can change its objects.
 // It returns nil if ctx is done first.
 func read(ctx context.Context, s Script, resolve func(from, spec string) string) *file {
-	f := newFile(s.URL, lex(s.Source, MaxTokens))
-	if ctx.Err() != nil {
+	done := func() bool { return ctx.Err() != nil }
+	f := newFile(s.URL, lexUntil(s.Source, MaxTokens, done))
+	if done() {
 		return nil // a partly read file is dropped entirely
 	}
 	scopesOf(f, modulesOf(f))
+	if done() {
+		return nil
+	}
 	f.cls = classesOf(f)
-	for _, u := range f.scopes {
+	for k, u := range f.scopes {
+		if k&255 == 255 && done() {
+			return nil
+		}
 		u.declare()
 		u.bound, u.imports, u.exports = map[string]int{}, map[string]imported{}, map[string]exported{}
 	}
 	f.require, f.requireUnit = runtimeRequire(f)
-	for _, u := range f.scopes {
+	for k, u := range f.scopes {
+		if k&255 == 255 && done() {
+			return nil
+		}
 		u.links(resolve) // resolve the modules each scope imports
 	}
-	if ctx.Err() != nil {
+	if done() {
 		return nil
 	}
 	writes(f)

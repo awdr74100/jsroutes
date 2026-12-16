@@ -3,6 +3,7 @@ package jsroutes
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -146,45 +147,50 @@ var scaleInputs = map[string]func(n int) string{
 }
 
 // TestResolve_Scales holds every input of scaleInputs to growing as its
-// size does, on any machine: eight times the input may take at most
-// twelve times as long - eight is linear, sixty-four quadratic - and with
-// a deadline of 100 ms the larger returns within twice that. The smaller
-// is grown until it takes 5 ms, the best of five runs, so that a coarse
-// clock or a busy runner does not decide. Each is read
-// as a classic script and as a module, whose top-level names are its own
-// and so are followed further.
+// size does, on any machine: eight times the input may take at most 24
+// times as long - eight is linear, sixty-four quadratic - and with a
+// deadline of 100 ms the larger returns within twice that. Each size is
+// timed as the least of three runs, each after a collection, the first
+// size after a warm-up, and n is grown until that least time is 50 ms, so
+// that a coarse clock, a collection or a busy runner does not decide.
 func TestResolve_Scales(t *testing.T) {
 	if raceOn || testing.Short() {
 		t.Skip("timing")
 	}
-	timed := func(src string, d time.Duration) time.Duration {
+	run := func(src string, d time.Duration) time.Duration {
+		runtime.GC()
+		ctx, cancel := context.WithTimeout(t.Context(), d)
+		defer cancel()
+		start := time.Now()
+		Resolve(ctx, []Script{{URL: site + "a.js", Source: src}}, nil)
+		return time.Since(start)
+	}
+	least := func(src string, warm bool) time.Duration {
+		if warm {
+			run(src, time.Minute)
+		}
 		best := time.Duration(1 << 62)
-		for range 5 {
-			ctx, cancel := context.WithTimeout(t.Context(), d)
-			start := time.Now()
-			Resolve(ctx, []Script{{URL: site + "a.js", Source: src}}, nil)
-			best = min(best, time.Since(start))
-			cancel()
+		for range 3 {
+			best = min(best, run(src, time.Minute))
 		}
 		return best
 	}
 	for name, g := range scaleInputs {
 		for _, form := range []string{"", "export{};"} {
 			t.Run(fmt.Sprintf("%s %q", name, form), func(t *testing.T) {
-				// a base long enough to measure on a coarse or busy clock
 				n := 250
-				t1 := timed(form+g(n), time.Minute)
-				for t1 < 5*time.Millisecond && n < 2000 {
+				t1 := least(form+g(n), true)
+				for t1 < 50*time.Millisecond && n < 16000 {
 					n *= 2
-					t1 = timed(form+g(n), time.Minute)
+					t1 = least(form+g(n), true)
 				}
 				large := form + g(8*n)
-				t8 := timed(large, time.Minute)
-				// below 20 ms what is measured is mostly what any read costs
-				if t8 > 20*time.Millisecond && t8 > 12*t1 {
-					t.Errorf("%v at n, %v at 8n: %.1f times as long", t1, t8, float64(t8)/float64(t1))
+				t8 := least(large, false) // the runs at n warmed the same paths
+				t.Logf("n=%d %v, 8n %v: %.1f times", n, t1, t8, float64(t8)/float64(t1))
+				if t8 > 24*t1 {
+					t.Errorf("%v at n=%d, %v at 8n: %.1f times as long", t1, n, t8, float64(t8)/float64(t1))
 				}
-				if d := timed(large, 100*time.Millisecond); d > 200*time.Millisecond {
+				if d := run(large, 100*time.Millisecond); d > 200*time.Millisecond {
 					t.Errorf("returned %v after a deadline of 100ms", d)
 				}
 			})

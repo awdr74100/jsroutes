@@ -1204,19 +1204,19 @@ func (r *resolver) clientSafe(f *file, a span) bool {
 	return v
 }
 
-// argStarts returns where each argument of the call opened at p starts,
-// up to a spread, read once for the call.
-func (r *resolver) argStarts(f *file, p int) []int {
+// argStarts returns the index of each argument of the call opened at p,
+// by where it starts, up to a spread, read once for the call.
+func (r *resolver) argStarts(f *file, p int) map[int]int {
 	key := place{f, p}
 	if a, ok := r.args[key]; ok {
 		return a
 	}
-	var out []int
+	out := map[int]int{}
 	for m, end := p+1, f.closing(p); m < end && !f.at(m).p("..."); m = exprEnd2(f, m, end) + 1 {
-		out = append(out, m)
+		out[m] = len(out)
 	}
 	if r.args == nil {
-		r.args = map[place][]int{}
+		r.args = map[place]map[int]int{}
 	}
 	r.args[key] = out
 	return out
@@ -1231,8 +1231,8 @@ func (r *resolver) xKeeps(f *file, p, j int) bool {
 	if xc == nil {
 		return false // a function, or a class the reader does not see
 	}
-	k := slices.Index(r.argStarts(f, p), j)
-	if k < 0 {
+	k, given := r.argStarts(f, p)[j]
+	if !given {
 		return false // past a spread
 	}
 	info := r.classInfoOf(xf, xc)

@@ -119,7 +119,7 @@ type resolver struct {
 	safeClients    map[binding]bool                     // clients given by name that keep their base: see clientSafe
 	dyn            map[*file]bool                       // files with with or a direct eval: see dynamic
 	fromStrings    int                                  // whether a script makes code from a string, 0 not yet read: see codeMade
-	args           map[place][]int                      // where each argument of a call starts: see argStarts
+	args           map[place]map[int]int                // each argument of a call by where it starts: see argStarts
 	containers     map[binding]bool                     // names reached only by named members: see containerSafe
 	newInsts       map[place]*instance                  // each new C(...) agreeOn reads: see madeInstance
 	paths          map[string]bool                      // member paths the scripts assign to: see memberWritten
