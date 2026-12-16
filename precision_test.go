@@ -30,7 +30,8 @@ func TestResolve_Precision(t *testing.T) {
 		{"a base and a name not known", []string{`a.js: const B="/api/v1";const u=B+suffix;xhr.open(m,B+q)`}, nil},
 		{"a base, a slash, a name not known", []string{`a.js: const B="/api/v1";fetch(B+"/"+q)`}, []string{"GET /api/v1/{x}"}},
 		// GET only where the options cannot set another method
-		{"a spread after the method", []string{`a.js: const API="/api";function request(path,options){return fetch(API+path,{method:"GET",headers:h,...options})}request("/users",{method:"POST"});request("/users/"+id,{method:"DELETE"})`}, []string{"/api/users", "/api/users/{x}"}},
+		{"a spread after the method", []string{`a.js: const API="/api";function request(path,options){return fetch(API+path,{method:"GET",headers:h,...options})}request("/users",{method:"POST"});request("/users/"+id,{method:"DELETE"})`}, []string{"DELETE /api/users/{x}", "POST /api/users"}},
+		{"a spread after the method, of options that set none", []string{`a.js: const API="/api";function request(path,options){return fetch(API+path,{method:"PUT",...options})}request("/users",{headers:h})`}, []string{"PUT /api/users"}},
 		{"a spread before the method", []string{`a.js: const API="/api";fetch(API+"/users",{...o,method:"POST"})`}, []string{"POST /api/users"}},
 		{"options in a name", []string{`a.js: const API="/api";const options={method:"POST",body:b};fetch(API+"/users",options)`}, []string{"POST /api/users"}},
 		{"options a call makes", []string{`a.js: const API="/api";fetch(API+"/users",buildInit("POST"))`}, []string{"/api/users"}},
@@ -143,5 +144,51 @@ func TestResolve_FragmentsHoldNoMarks(t *testing.T) {
 		if !slices.Contains(res.Fragments, "/ws/chat") && !slices.Contains(res.Fragments, "/socket") {
 			t.Errorf("%s: fragments %q", src, res.Fragments)
 		}
+	}
+}
+
+// TestResolve_NotRequests leaves out what a request never sends: a value
+// no statement uses, and a link to part of a document.
+func TestResolve_NotRequests(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		scripts []string
+		want    []string
+	}{
+		{"a value no statement uses", []string{"a.js: var S=`application/x-tss-framed`;`${S}`;"}, nil},
+		{"a documentation link", []string{"a.js: var it=\"https://github.com/o/r\";function f(r){r.url=it+`#cannot-parse-style-attribute`;throw r}"}, nil},
+		{"a page's section", []string{"a.js: const B=\"/docs\";location.href=B+\"/guide#install\""}, nil},
+		{"a request with a fragment is still sent", []string{"a.js: const B=\"/api\";fetch(B+\"/items/list#top\")"}, []string{"GET /api/items/list"}},
+		{"a value returned is used", []string{"a.js: const B=\"/api\";export const f=()=>`${B}/users/list`"}, []string{"/api/users/list"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got, _ := run(t, c.scripts...); !slices.Equal(got, c.want) {
+				t.Errorf("got %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// TestResolve_FragmentLinks drops a link to part of a document only where
+// the code writes it to a member - an error's link to its documentation -
+// keeping the base it starts with a base; a URL with a fragment that is
+// sent, or kept in a list that is, stays a route.
+func TestResolve_FragmentLinks(t *testing.T) {
+	for _, c := range []struct {
+		name, src string
+		want      []string
+		fragment  string // a literal that must stay a fragment, not a path of its own
+	}{
+		{"a fragment URL sent", `const B="/api";const u=B+"/items/list#top";fetch(u)`, []string{"GET /api/items/list"}, "/api"},
+		{"a fragment URL kept in a list that is sent", `const B="https://api.example.com";const E=[B+"/v1/users",B+"/v1/orders#recent"]; E.forEach(e=>fetch(e))`, []string{"https://api.example.com/v1/orders", "https://api.example.com/v1/users"}, ""},
+		{"a documentation link written to an error", `const it="https://github.com/syntax-tree/hast-util-to-jsx-runtime";function f(r){r.url=it+"#cannot-parse-style-attribute";throw r}`, nil, "https://github.com/syntax-tree/hast-util-to-jsx-runtime"},
+		{"a link built and kept", "const B=\"/api\";const u=`${B}/users/${id}#comments`;g(u)", []string{"/api/users/{x}"}, "/api"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got, res := run(t, "a.js: "+c.src)
+			if !slices.Equal(got, c.want) || c.fragment != "" && !slices.Contains(res.Fragments, c.fragment) {
+				t.Errorf("got %q, want %q; fragments %q", got, c.want, res.Fragments)
+			}
+		})
 	}
 }

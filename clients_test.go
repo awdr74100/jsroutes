@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// TestResolve_Final pins what the final review found.
+// TestResolve_Clients pins how a request takes the base of its client.
 func TestResolve_Clients(t *testing.T) {
 	cases := []struct {
 		name    string

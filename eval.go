@@ -374,6 +374,11 @@ func (r *resolver) lookup(u *unit, names []string, depth int) []string {
 		}
 		return nil
 	}
+	if src, ok := u.picks[head]; ok && u.bound[head] == 1 {
+		// destructured once from a member path: read through it, where the
+		// pattern reads it
+		return r.lookup(src.at, append(slices.Clone(src.path), names[1:]...), depth+1)
+	}
 	if imp, ok := u.imports[head]; ok {
 		name, rest := imp.name, names[1:]
 		if imp.ns {
