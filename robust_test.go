@@ -130,7 +130,10 @@ func TestResolve_Linear(t *testing.T) {
 			seq(3000, func(i int) string {
 				return fmt.Sprintf(`const i%d=new R("https://h%d.test");i%d.x.y=1;i%d.get("/users/list");`, i, i, i, i)
 			}), 0},
-		{"defaults calling each other", `const B="/api";` + seq(40000, func(i int) string { return fmt.Sprintf("function g%d(p=g%d()){return fetch(B+p)}", i, i+1) }), 0},
+		// 40000 took 0.65 s here and over 1.5 s on a busy CI runner; at
+		// 20000 a linear read has room to spare, and one that grows with the
+		// square of the chain still takes minutes
+		{"defaults calling each other", `const B="/api";` + seq(20000, func(i int) string { return fmt.Sprintf("function g%d(p=g%d()){return fetch(B+p)}", i, i+1) }), 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var m0, m1 runtime.MemStats
