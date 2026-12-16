@@ -58,5 +58,6 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      - run: go test ./... # timing checks run here; the race detector slows code too much for them
       - run: go test -race ./...
       - run: go build -o jsroutes-ci ./cmd/jsroutes
