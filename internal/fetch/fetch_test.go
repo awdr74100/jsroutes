@@ -2,7 +2,9 @@ package fetch
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -250,7 +252,10 @@ func TestDialer_Private(t *testing.T) {
 		t.Fatalf("a private page's request: %v", err)
 	}
 	for _, h := range []string{"127.0.0.1", "localhost", "0.0.0.0", "[::ffff:127.0.0.1]", "[::1]", "127.1"} {
-		if err := get(f.public, "http://"+h+port+"/a.js"); !Private(err) {
+		// 127.1 resolves to loopback on some systems and to nothing on
+		// others: either way it is not reached
+		var dns *net.DNSError
+		if err := get(f.public, "http://"+h+port+"/a.js"); !Private(err) && !(h == "127.1" && errors.As(err, &dns) && dns.IsNotFound) {
 			t.Errorf("%s from a public page: %v", h, err)
 		}
 	}

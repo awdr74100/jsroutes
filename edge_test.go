@@ -121,9 +121,13 @@ func TestResolve_Bounds(t *testing.T) {
 		"a long array after a declaration": "var x=[" + strings.Repeat("a,", 1000000) + "a]",
 		"calls that fan out":               fan.String(),
 	} {
+		limit := 5 * time.Second
+		if raceOn {
+			limit = time.Minute // the race detector slows it several times; a hang still shows
+		}
 		start := time.Now()
 		res := Resolve(t.Context(), []Script{{URL: site + "a.js", Source: src}}, nil)
-		if d := time.Since(start); d > 5*time.Second {
+		if d := time.Since(start); d > limit {
 			t.Errorf("%s: %v", name, d)
 		}
 		if name == "calls that fan out" && len(res.Routes) == 0 {

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -418,13 +419,13 @@ func TestRun_OutputTargets(t *testing.T) {
 	if st, err := os.Lstat(link); err != nil || st.Mode()&os.ModeSymlink == 0 {
 		t.Error("the link was replaced")
 	}
-	if st, _ := os.Stat(target); st.Mode().Perm() != 0o640 || st.Size() == 0 {
+	if st, _ := os.Stat(target); st.Size() == 0 || runtime.GOOS != "windows" && st.Mode().Perm() != 0o640 {
 		t.Errorf("the file written: mode %v, %d bytes", st.Mode().Perm(), st.Size())
 	}
 	fresh := filepath.Join(dir, "fresh.txt")
 	cli(t, "", "-f", src, "-o", fresh)
-	if st, _ := os.Stat(fresh); st.Mode().Perm() != 0o644 {
-		t.Errorf("a new file: mode %v", st.Mode().Perm())
+	if st, err := os.Stat(fresh); err != nil || runtime.GOOS != "windows" && st.Mode().Perm()&0o600 != 0o600 {
+		t.Errorf("a new file: %v", err) // its other bits are the umask's
 	}
 }
 
@@ -534,18 +535,6 @@ func TestRun_Bounds(t *testing.T) {
 func TestPrintable_Bidi(t *testing.T) {
 	if got := printable("/api/\u202emth.x\u2066"); got != "/api/%E2%80%AEmth.x%E2%81%A6" {
 		t.Errorf("printable = %q", got)
-	}
-}
-
-// TestDescriptor checks which paths name an open descriptor.
-func TestDescriptor(t *testing.T) {
-	for p, want := range map[string]bool{
-		"/dev/fd/1": true, "/proc/self/fd/1": true, "/proc/42/fd/3": true,
-		"/dev/null": false, "/tmp/fd/1": false, "/proc/self/status": false, "out.txt": false,
-	} {
-		if descriptor(p) != want {
-			t.Errorf("descriptor(%q) = %v", p, !want)
-		}
 	}
 }
 

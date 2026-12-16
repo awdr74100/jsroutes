@@ -124,3 +124,15 @@ func TestOutput_Descriptor(t *testing.T) {
 		t.Errorf("wrote %q", b)
 	}
 }
+
+// TestDescriptor checks which paths name an open descriptor.
+func TestDescriptor(t *testing.T) {
+	for p, want := range map[string]bool{
+		"/dev/fd/1": true, "/proc/self/fd/1": true, "/proc/42/fd/3": true,
+		"/dev/null": false, "/tmp/fd/1": false, "/proc/self/status": false, "out.txt": false,
+	} {
+		if descriptor(p) != want {
+			t.Errorf("descriptor(%q) = %v", p, !want)
+		}
+	}
+}
