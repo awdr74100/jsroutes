@@ -82,6 +82,11 @@ func (r *resolver) clientSetAt(f *file, i int) (key string, base []string, w *ba
 	if callee := f.at(k - 1); callee.k == kID && (methods[callee.v] != "" || callee.v == "fetch" || callee.v == "$fetch") {
 		return "", nil, nil, "" // a request, not a client: x = api.get("/users")
 	}
+	if f.at(k-1).k == kID && f.at(k-2).id("new") && k-2 == j+1 {
+		if _, c := r.classNamed(f, k-1); c != nil {
+			return "", nil, nil, "" // an instance of a class the scripts define: its methods are read
+		}
+	}
 	whole := f.at(k+1).p("{") && f.closing(k+1) == rhsEnd-2
 	if whole || k+2 == rhsEnd {
 		var found bool
@@ -229,16 +234,140 @@ func (r *resolver) unread(f *file, i int) bool {
 		return true
 	}
 	if names[0] == "this" {
-		return false
+		return r.unreadThis(f, at, names)
 	}
 	o := f.unitAt(at).owner(names[0])
 	if o == nil {
 		return false
 	}
+	if len(names) == 2 && r.memberInstance(o, names) {
+		return true // m.x.get(path), m = {x: new C(...)}: C's method, not a client
+	}
 	if imp, ok := o.imports[names[0]]; ok && imp.mod != "" {
 		return r.unreadExport(imp, names[1:])
 	}
 	return unreadBinding(o, names[0])
+}
+
+// memberInstance reports whether names[0].names[1] is a member of an
+// object literal bound once in o whose value is new C(...) of a class the
+// scripts define.
+func (r *resolver) memberInstance(o *unit, names []string) bool {
+	sp, ok := o.names[names[0]]
+	if !ok {
+		sp, ok = o.tally.value[names[0]]
+	}
+	f := o.f
+	if !ok || o.bound[names[0]] != 1 || !f.at(sp.lo).p("{") || f.closing(sp.lo) != sp.hi-1 {
+		return false
+	}
+	end := sp.hi - 1
+	for m := sp.lo + 1; m < end; m = exprEnd2(f, m, end) + 1 {
+		if key := f.at(m); (key.k == kID || key.k == kStr) && key.v == names[1] && f.at(m+1).p(":") {
+			v := m + 2
+			if f.at(v).id("new") && f.at(v+1).k == kID {
+				_, c := r.classNamed(f, v+1)
+				return c != nil
+			}
+			return false
+		}
+	}
+	return false
+}
+
+// unreadThis is unread for a receiver on this, read with no instance: a
+// field of the class, or of one it extends, made with x.create(options)
+// whose base the reader cannot know without the instance - a constructor's
+// parameter, a value it cannot read - and this itself in a class whose
+// chain of classes runs past what is followed, where this.get(path) is a
+// method further up, not a client. A field given a parameter whole - an
+// injected client, as frameworks hand one in - is no such field.
+func (r *resolver) unreadThis(f *file, at int, names []string) bool {
+	cf, c := f, f.top.classAt(at)
+	if c == nil {
+		return false
+	}
+	if len(names) == 1 {
+		for depth := 0; c != nil && c.super != ""; depth++ {
+			if depth >= maxSupers {
+				return true
+			}
+			cf, c = r.classByName(cf, cf.unitAt(c.lo-1), c.super)
+		}
+		return false
+	}
+	if len(names) != 2 {
+		return false
+	}
+	for depth := 0; c != nil && depth <= maxSupers; depth++ {
+		if sp, ok := c.fields[names[1]]; ok {
+			if depth == 0 && sp.hi == sp.lo+1 && cf.at(sp.lo).k == kID {
+				return r.givenBased(cf, c, sp.lo)
+			}
+			if !cf.at(sp.hi - 1).p(")") {
+				return false
+			}
+			open := int(cf.pair[sp.hi-1])
+			if open <= sp.lo || !makesClient(cf, open) {
+				return false
+			}
+			_, known := r.madeClient(cf, open, nil, nil)
+			return !known
+		}
+		if c.written[names[1]] || c.super == "" {
+			return false
+		}
+		cf, c = r.classByName(cf, cf.unitAt(c.lo-1), c.super)
+	}
+	return false
+}
+
+// givenBased reports, for a field given the constructor's parameter at i
+// - an injected client - whether a new C(...) of the class in the scripts
+// passes a client with a base, or one the reader cannot follow: read with
+// no instance, the request could go to any of them. A class the scripts
+// never make, as a framework makes services, is given a client with none.
+func (r *resolver) givenBased(cf *file, c *class, i int) bool {
+	ctor := ctorUnit(cf, i, c)
+	if ctor == nil {
+		return false
+	}
+	k := slices.Index(ctor.def.params, cf.at(i).v)
+	if k < 0 || cf.unitAt(i).owner(cf.at(i).v) != ctor {
+		return false
+	}
+	for _, at := range r.newCalls(cf)[c.lo] {
+		in := &instance{f: cf, u: cf.unitAt(at), at: at, cf: cf, cls: c.lo}
+		a, ok := r.ctorArg(in, k)
+		if !ok {
+			continue // nothing passed: no client
+		}
+		if base, known := r.clientOf(cf, a, nil, nil, 0); !known || base != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// newCalls returns, by class, where f makes an instance of each class it
+// defines: new C(. One pass over the file, made once.
+func (r *resolver) newCalls(f *file) map[int][]int {
+	if m, ok := r.news[f]; ok {
+		return m
+	}
+	m := map[int][]int{}
+	for i, t := range f.ts {
+		if t.id("new") && f.at(i+1).k == kID && f.at(i+2).p("(") {
+			if cf, c := r.classNamed(f, i+1); c != nil && cf == f {
+				m[c.lo] = append(m[c.lo], i)
+			}
+		}
+	}
+	if r.news == nil {
+		r.news = map[*file]map[int][]int{}
+	}
+	r.news[f] = m
+	return m
 }
 
 // unreadBinding reports whether name, as bound in u, is a client whose
@@ -258,11 +387,122 @@ func unreadBinding(u *unit, name string) bool {
 	sp, ok := u.names[name]
 	switch {
 	case ok:
-		return holdsBase(u, sp, 0)
+		return holdsBase(u, sp, 0) || unreadOptions(u, sp, 0)
 	case u.fn && (slices.Contains(u.params, name) || slices.Contains(u.def.names, name)):
 		return !fetchParam(u, name) // a parameter may be any client, base and all
 	}
 	return false // destructured from a value: no base is shown
+}
+
+// unreadOptions reports whether the value at sp is made by a call given
+// options the reader cannot see - x.create(window.config), new C(cfg()) -
+// or by a call of a function of the scripts that returns such a value, one
+// level deep. A client made that way may have any base.
+func unreadOptions(u *unit, sp span, depth int) bool {
+	f := u.f
+	end := sp.hi - 1
+	if sp.hi <= sp.lo || !f.at(end).p(")") {
+		return false
+	}
+	open := int(f.pair[end])
+	if open <= sp.lo {
+		return false
+	}
+	if open == end-1 {
+		// a call with no argument: a function of the scripts may return
+		// such a client
+		if depth > 0 || f.at(open-1).k != kID || f.at(open-2).p(".") {
+			return false
+		}
+		g := f.unitAt(open - 1).owner(f.at(open - 1).v)
+		if g == nil {
+			return false
+		}
+		ret, ok := returnedSpan(f, g, f.at(open-1).v)
+		return ok && unreadOptions(f.unitAt(ret.lo), ret, depth+1)
+	}
+	j := open + 1
+	t := f.at(j)
+	unknownArg := t.k == kID && !notNames[t.v] && (f.at(j+1).p(".") || f.at(j+1).p("?.") || f.at(j+1).p("(") || f.at(j+1).p("["))
+	return unknownArg && makesClient(f, open) && !showsNoBase(f, j, f.closing(open))
+}
+
+// showsNoBase reports whether the options at j..end visibly hold no base:
+// Object.assign of object literals that set none and spread nothing, or
+// JSON.parse of a string that names no base key.
+func showsNoBase(f *file, j, end int) bool {
+	switch {
+	case f.at(j).id("Object") && f.at(j+1).p(".") && f.at(j+2).id("assign") && f.at(j+3).p("("):
+		shut := f.closing(j + 3)
+		if shut+1 != end {
+			return false
+		}
+		for k := j + 4; k < shut; k = exprEnd2(f, k, shut) + 1 {
+			if !f.at(k).p("{") || f.closing(k) != exprEnd2(f, k, shut)-1 {
+				return false
+			}
+			for m := k + 1; m < f.closing(k); m++ {
+				if _, _, ok := baseKeyAt(f, m); ok || f.at(m).p("...") {
+					return false
+				}
+			}
+		}
+		return true
+	case f.at(j).id("JSON") && f.at(j+1).p(".") && f.at(j+2).id("parse") && f.at(j+3).p("(") && f.at(j+4).k == kStr && f.at(j+5).p(")") && j+6 == end:
+		for key := range baseKeys {
+			if strings.Contains(f.at(j+4).v, `"`+key+`"`) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// makesClient reports whether the call whose parenthesis is at open makes
+// a client from options, by a shape that survives minification: a member
+// named create or extend, or one whose name starts with create
+// (x.create(cfg), ky.extend(cfg), (0,a.createClient)(cfg)). A call of a
+// call's result, o()(lib, Promise), makes no client, and neither does
+// new X(...): a class the scripts define is read as an instance, and a
+// builtin (new URLSearchParams(location.search)) is no client.
+func makesClient(f *file, open int) bool {
+	callee := open - 1
+	if f.at(callee).p(")") && f.at(callee-1).k == kID && f.at(callee-2).p(".") {
+		callee-- // (0, a.createClient)(cfg)
+	}
+	name := f.at(callee)
+	switch {
+	case name.k != kID:
+		return false
+	case f.at(callee-1).p(".") || f.at(callee-1).p("?."):
+		return name.v == "create" || name.v == "extend" || strings.HasPrefix(name.v, "create")
+	}
+	return false
+}
+
+// returnedSpan returns the expression a function bound to name in u
+// returns as its only statement: function name(){return X} or
+// name = () => X.
+func returnedSpan(f *file, u *unit, name string) (span, bool) {
+	for _, s := range f.scopes {
+		if !s.fn || s.parent != u || len(s.def.params) != 0 {
+			continue
+		}
+		key, ok := defKey(f, s.def.at)
+		if !ok || key.u != u || key.name != name {
+			continue
+		}
+		body := f.closing(s.def.at) + 1
+		switch {
+		case f.at(body).p("{") && f.at(body+1).id("return"):
+			end := exprEnd2(f, body+2, f.closing(body))
+			return span{body + 2, end}, true
+		case f.at(body).p("=>") && !f.at(body+1).p("{"):
+			return span{body + 1, exprEnd2(f, body+1, len(f.ts))}, true
+		}
+	}
+	return span{}, false
 }
 
 // holdsBase reports whether the expression at sp holds a base key, or
@@ -597,6 +837,11 @@ func (r *resolver) objectBase(u *unit, f *file, open int) (base []string, w *bas
 		base = r.expression(u, f, lo, stop, j, 0)
 		if key == "prefix" && !addresses(base) {
 			return nil, nil, false // a prefix of something other than an address, such as keys or names
+		}
+		for k := stop; k < end; k = exprEnd2(f, k+1, end) {
+			if f.at(k+1).p("...") && int(f.encl[k+1]) == open {
+				return nil, nil, true // a spread after it may set another: the base is unknown
+			}
 		}
 		return base, baseFormAt(u, f, lo, stop), true
 	}
@@ -977,12 +1222,37 @@ func (r *resolver) madeAt(u *unit, f *file, i int) (base []string, found bool) {
 // set on this is the property every instance shares, if one is set.
 func (r *resolver) clientKeyOf(u *unit, names []string, start int) string {
 	key := r.receiver(u, names, start)
+	if names[0] == "this" && len(names) == 2 && r.clients[key] == nil && !r.poisoned[key] {
+		if k, ok := r.superClient(u.f, start, names); ok {
+			return k // this.http a class it extends sets up
+		}
+	}
 	if names[0] == "this" && len(names) == 2 && r.clients[key] == nil && !r.poisoned[key] && !r.thisSet[key] {
 		if k := "shared\x00" + names[1]; r.clients[k] != nil || r.poisoned[k] {
 			return k
 		}
 	}
 	return key
+}
+
+// superClient finds the key of this.X in a class the class at start
+// extends, where that class sets X up and none between writes it.
+func (r *resolver) superClient(f *file, start int, names []string) (string, bool) {
+	cf, c := f, f.top.classAt(start)
+	for depth := 0; c != nil && c.super != "" && depth < maxSupers; depth++ {
+		if c.written[names[1]] {
+			return "", false
+		}
+		cf, c = r.classByName(cf, cf.unitAt(c.lo-1), c.super)
+		if c == nil {
+			return "", false
+		}
+		k := r.receiver(cf.unitAt(c.lo), names, c.lo)
+		if r.clients[k] != nil || r.poisoned[k] {
+			return k, true
+		}
+	}
+	return "", false
 }
 
 // joinBase joins a client's base and a path as such clients do: one slash

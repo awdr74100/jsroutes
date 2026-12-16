@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -63,7 +64,7 @@ var unknownCalls = map[string]bool{"encodeURIComponent": true, "encodeURI": true
 
 // node is an operand of a concatenation.
 type node struct {
-	k     byte // 'l' literal, 't' template, 'r' name or member path, 's' this.X, 'g' group, 'x' parenthesized expression, 'c' call, 'u' unknown
+	k     byte // 'l' literal, 't' template, 'r' name or member path, 's' this.X, 'g' group, 'x' parenthesized expression, 'c' call, 'j' array joined, 'u' unknown
 	s     string
 	names []string
 	parts []part
@@ -84,22 +85,29 @@ type resolver struct {
 	memo           map[memoKey][]string
 	busy           map[memoKey]bool
 	steps          int
-	done           bool                  // ctx was found done
-	fills          int                   // functions filled in for the call being followed
-	filled         map[fillKey]int       // how many calls deep each function was read with its arguments
-	fillsLeft      int                   // calls still to follow, in total
-	stack          []memoKey             // names being evaluated, innermost last
-	cyclic         map[memoKey]bool      // names found in a cycle: unknown
-	env            *scope                // values a call gave the parameters of the function being read
-	clients        map[string][]string   // base URLs of the clients the scripts create
-	poisoned       map[string]bool       // clients whose base is set to something unknown
-	rewrite        *rewrite              // the single URL rewriting the scripts set up
-	written        map[string][]baseForm // how each client's base is written
-	ownBases       map[objectPos]ownBase // the base each request object names
-	thisSet        map[string]bool       // this.name keys a class or constructor sets itself
-	rewriteUnknown bool                  // a request's URL is rewritten in a way not read
-	used           map[string]bool       // clients a route was built through
-	fns            map[fnKey]*fn         // functions with parameters that the scripts define
+	done           bool                                 // ctx was found done
+	fills          int                                  // functions filled in for the call being followed
+	filled         map[fillKey]int                      // how many calls deep each function was read with its arguments
+	fillsLeft      int                                  // calls still to follow, in total
+	stack          []memoKey                            // names being evaluated, innermost last
+	cyclic         map[memoKey]bool                     // names found in a cycle: unknown
+	env            *scope                               // values a call gave the parameters of the function being read
+	inst           *instance                            // the instance whose method is being read, if any
+	instances      map[span]*instance                   // instances made by new C(...), by where they are made
+	scanning       bool                                 // the functions are read and filled: the scan reads the rest
+	news           map[*file]map[int][]int              // where each file makes instances of its classes: see newCalls
+	changedNames   map[*file]map[boundName]bool         // names whose object something changes from outside: see changed
+	replaced       map[*file]map[methodKey]bool         // methods a file replaces: C.prototype.m = ..., this.m = ... in C
+	es5            map[*file]map[string]map[string]span // the fields of each constructor function, by file
+	clients        map[string][]string                  // base URLs of the clients the scripts create
+	poisoned       map[string]bool                      // clients whose base is set to something unknown
+	rewrite        *rewrite                             // the single URL rewriting the scripts set up
+	written        map[string][]baseForm                // how each client's base is written
+	ownBases       map[objectPos]ownBase                // the base each request object names
+	thisSet        map[string]bool                      // this.name keys a class or constructor sets itself
+	rewriteUnknown bool                                 // a request's URL is rewritten in a way not read
+	used           map[string]bool                      // clients a route was built through
+	fns            map[fnKey]*fn                        // functions with parameters that the scripts define
 	// the scripts rewrite URLs, whether or not the rewriting could be read,
 	// so a path sent as written may not be the one requested
 	rewriting bool
@@ -143,6 +151,11 @@ func operand(f *file, i, hi, depth int) (node, int, bool) {
 		n, j = node{k: 'l', s: *v}, f.closing(i)+3
 	case t.k == kTpl:
 		n, j = node{k: 't', parts: t.parts()}, i+1
+	case t.p("[") && joined(f, i):
+		// [a, ...b].join("/"): read with what is known of its elements
+		// when it is evaluated, a rest parameter's count among them
+		shut := f.closing(i)
+		n, j = node{k: 'j', f: f, lo: i, hi: shut, s: f.at(shut + 4).v}, shut+6
 	case t.id("new") && f.at(i+1).id("URL") && f.at(i+2).p("(") && i+2 < hi:
 		// new URL(path) or new URL(path, location.origin): the path
 		shut := f.closing(i + 2)
@@ -375,6 +388,9 @@ func (r *resolver) lookup(u *unit, names []string, depth int) []string {
 		if s := member(o, names[1:]); s != "" || len(names) > 1 && hasMember(o, names[1:]) {
 			return []string{s}
 		}
+		if s, ok := u.literals[head]; ok && len(names) > 1 {
+			return r.objectMember(u, s, names[1:], depth) // a member written as an expression
+		}
 		return nil
 	}
 	if src, ok := u.picks[head]; ok && u.bound[head] == 1 {
@@ -423,6 +439,21 @@ func (r *resolver) given(u *unit, names []string) ([]string, bool) {
 	return nil, false
 }
 
+// objectMember returns the value of a member of the object literal a
+// name is bound to, {base: API}.base, one member deep and written with a
+// key: what is spread into the object may set it, and leaves it unknown.
+func (r *resolver) objectMember(u *unit, s span, path []string, depth int) []string {
+	f := u.f
+	if len(path) != 1 || !f.at(s.lo).p("{") || f.closing(s.lo) != s.hi-1 {
+		return nil
+	}
+	said := methodIn(f, s.lo, path[0])
+	if !said.decided || said.at.hi <= said.at.lo {
+		return nil
+	}
+	return r.expression(u, f, said.at.lo, said.at.hi, said.at.lo, depth+1)
+}
+
 // named returns the values of a name bound once to the expression at s.
 // In a script or module the result is cached; in a function, names take
 // their values from each call.
@@ -435,7 +466,9 @@ func (r *resolver) named(u *unit, head string, s span, depth int) []string {
 		// name's value, and so on down, cost n to the power of the depth.
 		key.env = r.env
 	}
-	return r.once(key, func() []string { return r.expression(u, u.f, s.lo, s.hi, -1, depth+1) })
+	// at its own place, so that this.X in it is the field of the class it is
+	// written in
+	return r.once(key, func() []string { return r.expression(u, u.f, s.lo, s.hi, s.lo, depth+1) })
 }
 
 // once evaluates a name's value once and caches it. A name reached again
@@ -694,6 +727,8 @@ func (r *resolver) value(u *unit, n node, at, depth int) ([]string, int) {
 	case 'x':
 		v := r.expression(u, n.f, n.lo, n.hi, at, depth+1)
 		return v, used(v)
+	case 'j':
+		return r.evaluate(u, r.joinedNodes(n), at, depth+1, true)
 	case 'c':
 		v := r.returned(u, n, depth+1)
 		if v == nil {
@@ -703,6 +738,81 @@ func (r *resolver) value(u *unit, n node, at, depth int) ([]string, int) {
 	}
 	return nil, 0
 }
+
+// joined reports whether the array literal at open is joined at once by a
+// string: [a, b].join("/").
+func joined(f *file, open int) bool {
+	shut := f.closing(open)
+	return f.at(shut+1).p(".") && f.at(shut+2).id("join") && f.at(shut+3).p("(") && f.at(shut+4).k == kStr && f.at(shut+5).p(")")
+}
+
+// joinedNodes returns the elements of an array joined by a string, with
+// the string between them: a spread of a rest parameter, as is or mapped
+// (...ids, ...ids.map(encodeURIComponent)), as many unknown values as the
+// call being read gave it; any other spread, or an element not read, is
+// one unknown value.
+func (r *resolver) joinedNodes(n node) []node {
+	f := n.f
+	var out []node
+	add := func(m node) {
+		if len(out) > 0 {
+			out = append(out, node{k: 'l', s: n.s})
+		}
+		out = append(out, m)
+	}
+	for k := n.lo + 1; k < n.hi && len(out) < 2*maxChain; {
+		stop := exprEnd2(f, k, n.hi)
+		if f.at(k).p("...") {
+			count := -1
+			if t := f.at(k + 1); t.k == kID && (stop == k+2 || f.at(k+2).p(".") && f.at(k+3).id("map")) {
+				count = r.restCount(t.v)
+			}
+			if count < 0 {
+				add(node{k: 'u'})
+			}
+			for e := range max(count, 0) {
+				if v := r.restValue(f.at(k+1).v, e); len(v) == 1 && stop == k+2 {
+					add(node{k: 'l', s: v[0]}) // a value the call gave it
+					continue
+				}
+				add(node{k: 'u'})
+			}
+		} else if nodes, end := chain(f, k, stop); nodes != nil && end == stop {
+			add(node{k: 'g', group: nodes})
+		} else {
+			add(node{k: 'u'})
+		}
+		k = stop + 1
+	}
+	return out
+}
+
+// restCount returns how many values the call being read gave the rest
+// parameter name, or -1 if it is not known.
+func (r *resolver) restCount(name string) int {
+	for s := r.env; s != nil; s = s.up {
+		if v, ok := s.vals[restKey(name)]; ok && len(v) == 1 {
+			if n, err := strconv.Atoi(v[0]); err == nil {
+				return n
+			}
+		}
+	}
+	return -1
+}
+
+// restValue returns the e-th value the call being read gave the rest
+// parameter name, or nil.
+func (r *resolver) restValue(name string, e int) []string {
+	for s := r.env; s != nil; s = s.up {
+		if v, ok := s.vals[restKey(name)+"\x00"+strconv.Itoa(e)]; ok {
+			return v
+		}
+	}
+	return nil
+}
+
+// restKey is where a scope keeps how many values a rest parameter got.
+func restKey(name string) string { return "...\x00" + name }
 
 // followed reports whether a member access, call or index follows at i,
 // in which case the call before it is not the value.
@@ -757,9 +867,67 @@ func (r *resolver) returned(u *unit, n node, depth int) []string {
 			}
 			lo, hi = lo+1, exprEnd2(f, lo+1, hi)
 		}
+		if vals := r.callArgs(u, n, s, depth); vals != nil {
+			// read with the arguments this call gives it
+			saved := r.env
+			r.env = &scope{u: s, vals: vals, up: saved}
+			defer func() { r.env = saved }()
+		}
 		return r.expression(s, f, lo, hi, lo, depth)
 	}
 	return nil
+}
+
+// callArgs returns what the call n gives the parameters of the function s
+// it calls, worked out where the call is: each parameter written as a
+// name, and how many values a rest parameter gets. Nil when the call's
+// arguments cannot be read apart, a spread among them.
+func (r *resolver) callArgs(u *unit, n node, s *unit, depth int) map[string][]string {
+	f := n.f
+	open := n.lo + 2*len(n.names) - 1
+	if f == nil || !f.at(open).p("(") {
+		return nil
+	}
+	shut := f.closing(open)
+	var args []span
+	for k := open + 1; k < shut; {
+		stop := exprEnd2(f, k, shut)
+		if f.at(k).p("...") {
+			return nil
+		}
+		args = append(args, span{k, stop})
+		k = stop + 1
+	}
+	// a parameter the call does not give is left unknown, not undefined:
+	// what such a function returns may be an object made of it, ref()
+	vals := map[string][]string{}
+	for i, p := range s.def.params {
+		switch d, ok := s.def.defaults[p]; {
+		case p == "":
+		case i < len(args):
+			if v := r.expression(u, f, args[i].lo, args[i].hi, args[i].lo, 0); v != nil {
+				vals[p] = v
+			}
+		case ok && depth < maxDepth:
+			// not given: its default, read where the function is, as deep as
+			// the call that reads it - a default calling a function whose
+			// default calls another is bounded like any chain of calls
+			if v := r.expression(s, s.f, d.lo, d.hi, d.lo, depth+1); v != nil {
+				vals[p] = v
+			}
+		}
+	}
+	if s.def.rest != "" {
+		first := len(s.def.params) - 1
+		vals[restKey(s.def.rest)] = []string{strconv.Itoa(max(len(args)-first, 0))}
+		for i := max(first, 0); i < len(args); i++ {
+			// each value it got, for an array that spreads it
+			if v := r.expression(u, f, args[i].lo, args[i].hi, args[i].lo, 0); v != nil {
+				vals[restKey(s.def.rest)+"\x00"+strconv.Itoa(i-first)] = v
+			}
+		}
+	}
+	return vals
 }
 
 // definer follows an imported name to the module that defines it, and
@@ -864,7 +1032,7 @@ func (r *resolver) field(u *unit, n node, at, depth int) []string {
 		}
 		c := u.classAt(at)
 		if c == nil {
-			return nil
+			return r.compiledField(u, n.names[0], at, depth)
 		}
 		s, ok := c.fields[n.names[0]]
 		if !ok {
@@ -873,8 +1041,133 @@ func (r *resolver) field(u *unit, n node, at, depth int) []string {
 		// evaluated where it is written (a constructor's parameters and
 		// locals, or what the class sees), not in the scope of the use
 		key := memoKey{name: n.names[0], at: c.lo, f: u.f}
+		if in := r.inst; in != nil && in.opaque {
+			return nil // an instance changed after it was made: this.X may be anything
+		}
+		if in := r.inst; in != nil && in.cf == u.f && in.cls == c.lo && len(c.assigns) > 0 {
+			// Object.assign(this, options): what this instance was given
+			sp, override, unknown := r.assigned(in, u.f, c, n.names[0])
+			switch {
+			case unknown:
+				return nil
+			case override:
+				return r.expression(in.f.unitAt(sp.lo), in.f, sp.lo, sp.hi, sp.lo, depth+1)
+			}
+		}
+		if in := r.inst; in != nil && in.cf == u.f && in.cls == c.lo {
+			if ctor := ctorUnit(u.f, s.lo, c); ctor != nil {
+				// read for an instance: its constructor's parameters are
+				// what new C(...) gave it
+				args := r.ctorScope(in, ctor)
+				key.env = args
+				return r.once(key, func() []string {
+					saved := r.env
+					r.env = args
+					defer func() { r.env = saved }()
+					return r.expression(u.f.unitAt(s.lo), u.f, s.lo, s.hi, s.lo, depth+1)
+				})
+			}
+		}
 		return r.once(key, func() []string { return r.expression(u.f.unitAt(s.lo), u.f, s.lo, s.hi, s.lo, depth+1) })
 	}
+}
+
+// compiledField returns the value of this.name outside class syntax: a
+// constructor function and the methods put on its prototype, as compilers
+// write classes for older JavaScript. The field is what the constructor or
+// a method writes to this.name, written once.
+func (r *resolver) compiledField(u *unit, name string, at, depth int) []string {
+	ctor := constructorOf(u.f.unitAt(at))
+	if ctor == "" {
+		return nil
+	}
+	s, ok := r.compiledFields(u.f)[ctor][name]
+	if !ok {
+		return nil
+	}
+	key := memoKey{name: ctor + "\x00" + name, f: u.f, at: -1}
+	return r.once(key, func() []string { return r.expression(u.f.unitAt(s.lo), u.f, s.lo, s.hi, s.lo, depth+1) })
+}
+
+// compiledFields returns, for each constructor function of f, the fields
+// its this is given once: this.name = value in the constructor or in a
+// method of its prototype. One pass over the file, made once.
+func (r *resolver) compiledFields(f *file) map[string]map[string]span {
+	if m, ok := r.es5[f]; ok {
+		return m
+	}
+	count := map[string]map[string]int{}
+	given := map[string]map[string]span{}
+	for i := range f.ts {
+		self := f.ts[i].id("this")
+		if !self && !thisAlias(f, i) || f.at(i-1).p(".") || !f.at(i+1).p(".") || f.at(i+2).k != kID {
+			continue
+		}
+		next := f.at(i + 3)
+		if next.k != kP || !assigns[next.v] && next.v != "++" && next.v != "--" {
+			continue
+		}
+		ctor, own := thisWriter(f, i, self)
+		if ctor == "" {
+			continue
+		}
+		if count[ctor] == nil {
+			count[ctor], given[ctor] = map[string]int{}, map[string]span{}
+		}
+		name := f.at(i + 2).v
+		count[ctor][name]++
+		if next.v == "=" && own {
+			given[ctor][name] = span{i + 4, exprEnd2(f, i+4, f.unitAt(i).hi)}
+		}
+	}
+	out := map[string]map[string]span{}
+	for ctor, names := range count {
+		for name, n := range names {
+			if s, ok := given[ctor][name]; n == 1 && ok {
+				if out[ctor] == nil {
+					out[ctor] = map[string]span{}
+				}
+				out[ctor][name] = s
+			}
+		}
+	}
+	if r.es5 == nil {
+		r.es5 = map[*file]map[string]map[string]span{}
+	}
+	r.es5[f] = out
+	return out
+}
+
+// thisWriter returns whose this a write at i is to: the function's own, or,
+// written in a callback of it - function(){ this.x = } handed to a helper
+// that calls it with the instance, or _this.x = through an alias - the
+// enclosing constructor's or method's. own says it is the function's own:
+// a write from a callback is a second write, never the field's value.
+func thisWriter(f *file, i int, self bool) (ctor string, own bool) {
+	at := f.unitAt(i)
+	if !self {
+		at = f.unitAt(i).owner(f.ts[i].v)
+	}
+	ctor, own = constructorOf(at), self
+	for u := at; ctor == "" && u != nil; u = u.parent {
+		ctor, own = constructorOf(u), false
+	}
+	return ctor, own
+}
+
+// ctorUnit returns the constructor of class c whose body holds at,
+// or nil when at is not in it.
+func ctorUnit(f *file, at int, c *class) *unit {
+	for u := f.unitAt(at); u != nil && u.lo >= c.lo; u = u.parent {
+		if !u.fn {
+			continue
+		}
+		if k, ok := defKey(f, u.def.at); ok && k.cls == c.lo && k.name == "constructor" {
+			return u
+		}
+		return nil
+	}
+	return nil
 }
 
 // truth reports whether a condition's values are all true (1), all false

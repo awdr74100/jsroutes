@@ -189,6 +189,7 @@ func read(ctx context.Context, s Script, resolve func(from, spec string) string)
 	f.settled = true
 	picks(f)
 	escapes(f)
+	aliasWrites(f)
 	return f
 }
 
@@ -456,6 +457,7 @@ func (r *resolver) routes(files []*file) Result {
 		}
 	}, sc.filled)
 	sc.apis(files)
+	r.scanning = true
 	for _, f := range files {
 		for i := 0; i < len(f.ts) && r.ctx.Err() == nil; {
 			i = sc.at(f, i)
@@ -1615,6 +1617,17 @@ func fetchParam(u *unit, name string) bool {
 // fetch(..., {method}), an XMLHttpRequest's open(method, ...), or
 // {url: ..., method}. When the address is first assigned to a name, it
 // reports neither.
+// verbParam reports whether the name at i is a parameter of the function
+// it is used in, which a call may give an HTTP verb.
+func verbParam(f *file, i int) bool {
+	t := f.at(i)
+	if t.k != kID {
+		return false
+	}
+	o := f.unitAt(i).owner(t.v)
+	return o != nil && o.fn && slices.Contains(o.params, t.v)
+}
+
 func sinkMethod(f *file, i, end int) (string, bool) {
 	prev := f.at(i - 1)
 	switch {
@@ -1626,6 +1639,10 @@ func sinkMethod(f *file, i, end int) (string, bool) {
 		httpMethod(f.at(i-2).v) != "":
 		// http.request("PATCH", url): the verb first, then the address
 		return httpMethod(f.at(i - 2).v), true
+	case prev.p(",") && verbParam(f, i-2) && f.at(i-3).p("(") && (f.at(i-4).id("request") && f.at(i-5).p(".") || f.at(i-4).id("open")):
+		// http.request(m, url) or xhr.open(m, url) in a function given the
+		// verb as its parameter m: the method each call passes
+		return "", true
 	case prev.p(":") && f.at(i-2).id("url"):
 		// {url, method} is a request where it is handed to a call; returned
 		// or stored, it goes to code that may add a base of its own
@@ -2086,6 +2103,17 @@ func readMethod(f *file, open int, keys []string) said {
 			}
 		case t.k == kID && slices.Contains(keys, t.v) && (f.at(j+1).p(",") || f.at(j+1).p("}")):
 			out = said{decided: true, at: span{j, j + 1}} // {method}: the value the name holds
+		case t.p("[") && f.at(j+1).k == kStr && slices.Contains(keys, f.at(j+1).v) && f.at(j+2).p("]") && f.at(j+3).p(":"):
+			// ["method"]: v, a computed key written as a string: the same member
+			stop := exprEnd2(f, j+4, obj)
+			out = said{decided: true, at: span{j + 4, stop}}
+			if v := f.at(j + 4); v.k == kStr && stop == j+5 {
+				out.method = httpMethod(v.v)
+			}
+		case (t.id("get") || t.id("set")) && (f.at(j+1).k == kID || f.at(j+1).k == kStr) && slices.Contains(keys, f.at(j+1).v) && f.at(j+2).p("("):
+			out = said{decided: true} // an accessor: what the member holds is not read
+		case t.p("[") && (f.at(j+1).k != kStr || !f.at(j+2).p("]")):
+			out = said{decided: true} // a key worked out at run time may be this one
 		}
 	}
 	return out

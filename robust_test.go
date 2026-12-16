@@ -99,6 +99,37 @@ func TestResolve_Linear(t *testing.T) {
 			seq(4000, func(i int) string { return fmt.Sprintf("var v%d=q+%d;", i, i) }) + "fetch('/api/x/'+p0,p1);" +
 			seq(400, func(i int) string { return fmt.Sprintf("p%d=p%d||{};", i, i) }) + seq(400, func(i int) string { return fmt.Sprintf("p%d.method=\"POST\";", i) }) + "}" +
 			seq(400, func(i int) string { return fmt.Sprintf("w('/a%d',{method:'PUT'});", i) }), 0},
+		// clients of the scripts' own: many instances of one class, a
+		// method chain through this, compiled classes, and helpers whose
+		// calls nest - each read once for what it is given
+		{"many instances of a client class", `class R{constructor(t){this.b=t}request(m,u){return fetch(this.b+u,{method:m})}get(u){return this.request("GET",u)}}` +
+			seq(2000, func(i int) string {
+				return fmt.Sprintf(`const i%d=new R("https://h%d.test");i%d.get("/users/list");`, i, i, i)
+			}), 0},
+		{"a long chain of methods through this", "class R{constructor(t){this.b=t}m0(u){return fetch(this.b+u)}" +
+			seq(3000, func(i int) string { return fmt.Sprintf(`m%d(u){return this.m%d(u+"/s")}`, i+1, i) }) + `}const r=new R("/api");r.m3000("/x");`, 0},
+		{"many compiled classes", seq(4000, func(i int) string {
+			return fmt.Sprintf(`var S%d=function(){function t(h){this.http=h,this.url="/api/e%d"}return t.prototype.get=function(){return this.http.get(this.url)},t}();`, i, i)
+		}), 0},
+		{"helpers calling helpers", `const h0=(a,...t)=>[a,...t].join("/");` +
+			seq(3000, func(i int) string { return fmt.Sprintf(`const h%d=(a,b)=>h%d(a,b,b);`, i+1, i) }) + `axios.get(h3000("/api",id));`, 0},
+		// fields written through aliases of this in callbacks, constructors
+		// given many arguments, and instances reached past a member: each
+		// pass over the file is made once
+		{"fields written through aliases of this", `var A=(function(){function A(){` +
+			seq(3000, func(i int) string { return fmt.Sprintf(`this.f%d="/api/f%d";`, i, i) }) + `}` +
+			seq(3000, func(i int) string {
+				return fmt.Sprintf(`A.prototype.m%d=function(){var _this=this;load().then(function(c){_this.f%d=c.u});return axios.get(this.f%d+"/x")};`, i, i, i)
+			}) + `return A}())`, 0},
+		{"a constructor given many arguments", "class C{constructor(" + strings.TrimSuffix(seq(2000, func(i int) string { return fmt.Sprintf("p%d,", i) }), ",") + "){" +
+			seq(2000, func(i int) string { return fmt.Sprintf("this.f%d=axios.create({baseURL:p%d});", i, i) }) + "}" +
+			seq(2000, func(i int) string { return fmt.Sprintf(`m%d(u){return this.f%d.get(u)}`, i, i) }) + "}" +
+			"const c=new C(" + strings.TrimSuffix(seq(2000, func(i int) string { return fmt.Sprintf(`"/b%d",`, i) }), ",") + ");" +
+			seq(2000, func(i int) string { return fmt.Sprintf(`c.m%d("/users/list");`, i) }), 0},
+		{"instances reached past a member", `class R{constructor(t){this.b=t}get(u){return fetch(this.b+u)}}` +
+			seq(3000, func(i int) string {
+				return fmt.Sprintf(`const i%d=new R("https://h%d.test");i%d.x.y=1;i%d.get("/users/list");`, i, i, i, i)
+			}), 0},
 		{"defaults calling each other", `const B="/api";` + seq(40000, func(i int) string { return fmt.Sprintf("function g%d(p=g%d()){return fetch(B+p)}", i, i+1) }), 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {

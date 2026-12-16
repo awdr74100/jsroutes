@@ -181,6 +181,12 @@ func next(src string, i int, out []tok) (tok, int) {
 		return tok{k: kRe}, regexEnd(src, i+1)
 	}
 	r, size := utf8.DecodeRuneInString(src[i:])
+	if c == '#' && i+1 < len(src) {
+		// a private name, #base: one name, read like this.base
+		if r2, _ := utf8.DecodeRuneInString(src[i+1:]); identStart(r2) {
+			r, size = r2, 1+utf8.RuneLen(r2)
+		}
+	}
 	switch {
 	case identStart(r):
 		j := i + size
