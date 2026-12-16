@@ -25,6 +25,7 @@ and never executes them.
 | `bench/realworld`       | Fifteen front ends of one app at pinned commits, truth from their source. |
 | `bench/clients`         | One module per HTTP client library, built with Vite and webpack.         |
 | `bench/apps`            | Real open-source apps in Docker, scored against their own OpenAPI documents. |
+| `bench/wrappers`        | Eleven real front ends calling their API through an object or class client of their own, truth from their source. |
 | `scripts/release.sh`    | Cutting a release.                                                       |
 
 ## Rules of the reader

@@ -55,6 +55,7 @@ tasks:
     cmds:
       - task: bench:realworld
       - task: bench:clients
+      - task: bench:wrappers
 
   bench:realworld:
     desc: Fifteen front ends of one app, scored against the API calls in their source
@@ -67,6 +68,12 @@ tasks:
     cmds:
       - bench/clients/build.sh
       - python3 -I bench/clients/score.py
+
+  bench:wrappers:
+    desc: Eleven real front ends calling their API through a client object or class of their own
+    cmds:
+      - bench/wrappers/build.sh
+      - python3 -I bench/wrappers/score.py
 
   bench:apps:
     desc: Real open-source apps in Docker, scored against their OpenAPI documents (about 45 minutes)
