@@ -20,9 +20,9 @@ func TestResolve_Precision(t *testing.T) {
 		{"a client in one module, a parameter of its name in another", []string{`a.js: x({1:(e,t,r)=>{function o(){const e=r.A.create({baseURL:"/api/v1"});e.get("/me/profile")}},2:(e,t,r)=>{function a(e){return{page:e.get("page/next")}}}})`}, []string{"GET /api/v1/me/profile"}},
 		{"a client a nested function reads", []string{`a.js: const api=axios.create({baseURL:"/api"});function load(){return api.get("/users/list")}`}, []string{"GET /api/users/list"}},
 		// unknown text inside a segment becomes {x}, and reading continues
-		{"an unknown inside a segment", []string{"a.js: const API=`/api`;fetch(`${API}/users/${user.id}.json`)"}, []string{"GET /api/users/{x}"}},
+		{"an unknown inside a segment", []string{"a.js: const API=`/api`;fetch(`${API}/users/${user.id}.json`)"}, []string{"GET /api/users/{x}.json"}},
 		{"two unknowns in a segment, and more after", []string{"a.js: const API=`/api`;axios.delete(`${API}/users/${u.id}_${slot}/avatar`)"}, []string{"DELETE /api/users/{x}/avatar"}},
-		{"a version written into a segment", []string{"a.js: const API=`/api`;fetch(`${API}/v${cfg.version}/users`)"}, []string{"GET /api/{x}/users"}},
+		{"a version written into a segment", []string{"a.js: const API=`/api`;fetch(`${API}/v${cfg.version}/users`)"}, []string{"GET /api/v{x}/users"}},
 		{"a file name from an unknown under a CDN", []string{"a.js: const CDN=`https://cdn.x.test`;img.src=`${CDN}/${p.id}@2x.png`"}, nil},
 		// a base followed by an unknown without a slash is not a route
 		{"a base and a location's path", []string{`a.js: const B="/api";fetch(B+window.location.pathname)`}, nil},

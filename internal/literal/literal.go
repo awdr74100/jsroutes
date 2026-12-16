@@ -9,7 +9,12 @@ import (
 )
 
 var (
-	path    = regexp.MustCompile("[\"'`](/[A-Za-z0-9_\\-.~%/{}:$@!*+,;=?&#]{1,200})[\"'`]")
+	path = regexp.MustCompile("[\"'`](/[A-Za-z0-9_\\-.~%/{}:$@!*+,;=?&#]{1,200})[\"'`]")
+	// hosted is a URL whose host is written but whose port, or a part
+	// after a dot, is filled in at run time - http://localhost:${port}/api/x
+	// - whose path is written whole. A host filled in whole names another
+	// service altogether.
+	hosted  = regexp.MustCompile("`https?://[A-Za-z0-9.-]*[A-Za-z0-9-][.:]\\$\\{[^}]*\\}[A-Za-z0-9.:-]*(/[A-Za-z0-9_\\-.~%/{}:$@!*+,;=?&#]{1,200})`")
 	static  = regexp.MustCompile(`(?i)\.(png|jpe?g|gif|svg|ico|webp|avif|bmp|css|map|woff2?|ttf|otf|eot|mp4|webm|mp3|wav|pdf|js|mjs)$`)
 	route   = regexp.MustCompile(`^(/[A-Za-z0-9_.~-]*[A-Za-z]{2}[A-Za-z0-9_.~-]*|/\{x\}|/[A-Za-z0-9_.~-]+)+/?$`)
 	notPath = regexp.MustCompile(`(^|/)\.\.?(/|$)|^/(proc|etc|usr|dev|sys|bin|sbin|lib|lib64|opt|root)(/|$)`)
@@ -26,7 +31,7 @@ var (
 func Paths(src string) []string {
 	var out []string
 	seen := map[string]bool{}
-	for _, m := range path.FindAllStringSubmatch(src, -1) {
+	for _, m := range append(path.FindAllStringSubmatch(src, -1), hosted.FindAllStringSubmatch(src, -1)...) {
 		p, _, _ := strings.Cut(filled.ReplaceAllString(m[1], "{x}"), "?")
 		p, _, _ = strings.Cut(p, "#")
 		p = placeholders(p)

@@ -92,6 +92,13 @@ func TestResolve_Linear(t *testing.T) {
 		{"request objects in one argument", "f(0," + rep(`r({url:"/a"})+`, 64000) + "0)", 0},
 		{"request objects in a chain of conditions", "f(e=>a" + rep(`&&r({url:"/a"})`, 64000) + ")", 0},
 		{"request objects in a later argument", `fetch("/x",` + rep(`g({path:"/a",method:"post"}),`, 40000) + "0)", 0},
+		// a wrapper's options defaulted (o = o || {}), each parameter
+		// reassigned, called many times: what the body does to each
+		// parameter is read once, not once per call
+		{"parameters reassigned, many calls", "function w(" + strings.TrimSuffix(seq(400, func(i int) string { return fmt.Sprintf("p%d,", i) }), ",") + "){" +
+			seq(4000, func(i int) string { return fmt.Sprintf("var v%d=q+%d;", i, i) }) + "fetch('/api/x/'+p0,p1);" +
+			seq(400, func(i int) string { return fmt.Sprintf("p%d=p%d||{};", i, i) }) + seq(400, func(i int) string { return fmt.Sprintf("p%d.method=\"POST\";", i) }) + "}" +
+			seq(400, func(i int) string { return fmt.Sprintf("w('/a%d',{method:'PUT'});", i) }), 0},
 		{"defaults calling each other", `const B="/api";` + seq(40000, func(i int) string { return fmt.Sprintf("function g%d(p=g%d()){return fetch(B+p)}", i, i+1) }), 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {

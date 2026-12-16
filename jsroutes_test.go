@@ -51,6 +51,27 @@ func TestResolve(t *testing.T) {
 		want    []string
 	}{
 		// one scope
+		// shapes from real Rails apps (lobsters, maybe, once-campfire, @rails/request.js)
+		{"options given a default keep the call's method", []string{"a.js: const w=(url,params)=>{params=params||{};params['headers']=params['headers']||new Headers;return fetch(url,params)};w('/comments/'+id+'/delete',{method:'post'});w('/comments/'+id+'/reply')"}, []string{"GET /comments/{x}/reply", "POST /comments/{x}/delete"}},
+		{"options given a default with ??= and if", []string{"a.js: function w(u,o){o??={};return fetch(u,o)}function v(u,o){if(!o)o={};return fetch(u,o)}w('/api/a/list',{method:'PUT'});v('/api/b/list',{method:'PATCH'})"}, []string{"PATCH /api/b/list", "PUT /api/a/list"}},
+		{"options given another value are unknown", []string{"a.js: function w(u,o){o=o||{method:'DELETE'};return fetch(u,o)}function v(u,o){o=cfg;return fetch(u,o)}w('/api/a/list',{method:'PUT'});v('/api/b/list',{method:'PATCH'})"}, []string{"/api/a/list", "/api/b/list"}},
+		{"a request object made with its method first", []string{`a.js: class FetchRequest{constructor(t,e,n={}){this.method=t;this.url=e}async perform(){const t=window.Turbo?window.Turbo.fetch:window.fetch;return t(this.url,{method:this.method})}}async function i(t,e){const n=new FetchRequest("post",t,e);return n.perform()}export{i as post};i("/unfurl_link",{body:b});new FetchRequest("PUT","/api/items/old")`}, []string{"POST /unfurl_link", "PUT /api/items/old"}},
+		// a constructor makes a request only where the scripts define it and
+		// its code sends one: a builtin, a label, or code that sends nothing
+		// is no request
+		{"a constructor that is not a request", []string{`a.js: class Item{constructor(m,u){this.m=m;this.u=u}fetch(){return 1}}sel.add(new Option("Delete","/posts/"+id+"/delete"));new URL("delete","https://api.example.com/items/");new ui.MenuItem("put","/settings/profile/update");new Item("post","/settings/profile/save");new FetchRequest("post","/api/analytics");class Store{constructor(m,u){this.u=u}load(){return this.db.fetch(this.u)}}new Store("get","/api/items/list")`}, nil},
+		{"a method written as a label is no request", []string{`a.js: class R{constructor(m,u){this.u=u}go(){return fetch(this.u)}}new R("Delete","/posts/old/delete")`}, nil},
+		{"a constructor given a method that is not first is no request", []string{`a.js: const r=new Route("/api/items/list","post");const q=new Thing(m,"/api/other/list")`}, nil},
+		{"a verb imported from a module not read is no request", []string{`a.js: import{post,destroy as d}from"@rails/request.js";import{get}from"idb-keyval";post("/api/analytics");d("/api/items/old");get("/api/users")`}, nil},
+		{"a verb imported from a module read is read there", []string{`a.js: export function post(u){return fetch("/v2"+u,{method:"POST"})}`, `b.js: import{post}from"./a.js";post("/users/list")`}, []string{"POST /v2/users/list"}},
+		{"a local function named as a verb is no request", []string{`a.js: function post(u){store.push(u)}post("/users/list")`}, nil},
+		{"a scoped package's name is no route", []string{`a.js: function fe$3(t,e){const n=de$3.maybeFromEditor(t);if(!n)return;const i=n.extensionNameMap.get(e);return i?i.getExtensionDependency():void 0}class K{insertNewAfter(t,e=true){if(!fe$3(Zs(),"@lexical/code")){return 1}}}fetch("/@alice/statuses")`}, []string{"GET /@alice/statuses"}},
+		{"another binding of defaulted options makes them unknown", []string{"a.js: function w(u,o){o=o||{};[o]=list;return fetch(u,o)}w('/api/a/list',{method:'PUT'})"}, []string{"/api/a/list"}},
+		{"a verb imported from a module read but not sending there", []string{`a.js: export function post(u){queue.push(u)}`, `b.js: import{post}from"./a.js";post("/users/list")`}, nil},
+		{"a call that fills a function with a base is no request of its own", []string{`a.js: const w=(u,o)=>fetch("/api"+u,o);const h=()=>{w("/users/list",{method:"post"})};document.addEventListener("click",h);w("/users/"+id,{method:"post"})`}, []string{"POST /api/users/list", "POST /api/users/{x}"}},
+		{"a parameter and an extension in a segment", []string{"a.js: class S{get(id){return fetch(`/currencies/${id}.json`).then(r=>r.json())}}"}, []string{"GET /currencies/{x}.json"}},
+		{"a parameter and other text in a segment is not read", []string{"a.js: function a(p){return fetch('/api/users'+p)}function b(p){return fetch(`/xl/comments${p}.xml`)}"}, nil},
+		{"a host that runs into an unknown", []string{"a.js: const p=x?'next':`v${V.major}`;fetch(`https://${p}.angular.dev`+'/errors/list');fetch(`https://api${n}.example.com/v1/items`)"}, []string{"GET https://next.angular.dev/errors/list"}},
 		{"a base and an object's member", []string{`a.js: const b="workshop/",r={X:"api/m/report"};const u=b+r.X;get(u)`}, []string{"workshop/api/m/report"}},
 		{"nested object", []string{`a.js: const c={api:{base:"/v2"}};x(c.api.base+"/users/list")`}, []string{"/v2/users/list"}},
 		{"a whole URL sent is a route", []string{`a.js: fetch("/api/users")`}, []string{"GET /api/users"}},
@@ -214,7 +235,14 @@ func TestResolve(t *testing.T) {
 		{"an object that spreads cannot say what it lacks", []string{`a.js: const B={...o,NODE_ENV:"production"}.API_URL||"/api/env";fetch(B+"/widgets")`}, nil},
 		{"markup is no route", []string{"a.js: const B=\"/web\";el.innerHTML=B+\"/</button>\";x(B+\"/<!--slot-->\")"}, nil},
 		{"a placeholder in angle brackets is a route", []string{`a.js: const B="/api";fetch(B+"/users/<id>")`}, []string{"GET /api/users/{x}"}},
-		{"an image built is no route", []string{`a.js: const C="/img";fetch(C+"/ratings/"+n+".png");fetch(C+"/ratings/"+n+".json")`}, []string{"GET /img/ratings/{x}"}},
+		// a file a request fetches keeps the request: the record it names, as
+		// {x} where the extension is an image's or a document's
+		{"a file fetched by a name built keeps its request", []string{"a.js: const C=\"/img\";fetch(C+\"/ratings/\"+n+\".png\");fetch(C+\"/ratings/\"+n+\".json\");axios.get(`/api/invoices/${id}.pdf`,{responseType:\"blob\"})"}, []string{"GET /api/invoices/{x}", "GET /img/ratings/{x}", "GET /img/ratings/{x}.json"}},
+		// options a wrapper defaults and then sets the method on: the method
+		// it sets, or the fallback it writes where the call sets none; a
+		// write that cannot be read leaves the method unknown
+		{"options whose method the wrapper sets", []string{`a.js: function a(u,o){o=o||{};o.method="POST";return fetch(u,o)}function b(u,o){o??={};Object.assign(o,{method:"PUT"});return fetch(u,o)}function c(u,o){if(!o)o={};o.method=o.method||"DELETE";return fetch(u,o)}function d(u,o){o.method="POST";return fetch(u,o)}a("/api/a/list",{headers:{}});a("/api/b/list");b("/api/c/list",{body:"x"});c("/api/d/list",{credentials:"include"});c("/api/e/list",{method:"PATCH"});d("/api/f/list",{})`}, []string{"DELETE /api/d/list", "PATCH /api/e/list", "POST /api/a/list", "POST /api/b/list", "POST /api/f/list", "PUT /api/c/list"}},
+		{"options whose method is set where it cannot be read", []string{`a.js: function a(u,o){o.method=pick();return fetch(u,o)}function b(u,o){Object.assign(o,extra);return fetch(u,o)}function c(u,o){Object.assign(o,{headers:{}});return fetch(u,o)}a("/api/a/list",{method:"PUT"});a("/api/z/list");b("/api/b/list",{method:"PUT"});c("/api/c/list",{method:"PATCH"})`}, []string{"/api/a/list", "/api/b/list", "/api/z/list", "PATCH /api/c/list"}},
 		{"an API definition made through a bundle's call form, its endpoints chained", []string{"a.js: let i=(0,r.xP)({reducerPath:`legacyAPI`,baseQuery:(0,n.W)({baseURL:`/api`}),endpoints:()=>({})}).enhanceEndpoints({addTagTypes:[`a`]}).injectEndpoints({endpoints:e=>({listRoles:e.query({query:e=>({url:`/access-control/roles`})}),deleteRole:e.mutation({query:e=>({url:`/access-control/roles/${e.uid}`,method:`DELETE`})})})})"}, []string{"DELETE /api/access-control/roles/{x}", "GET /api/access-control/roles"}},
 		{"a request described to a call", []string{"a.js: let r=`/api/pets/${id}`;send({path:r,method:`DELETE`})"}, []string{"DELETE /api/pets/{x}"}},
 		{"a request described and returned, for code that may add a base", []string{"a.js: let r=`/api/pets/${id}`;return{path:r,method:`DELETE`}"}, nil},
@@ -334,6 +362,14 @@ func TestResolve_Fragments(t *testing.T) {
 		{[]string{`a.js: const h=axios.create({baseURL:"/api/v3"});h.interceptors.use(f)`}, nil},
 		{[]string{"a.js: const c=`.${p}-tooltip`;el.className=c+\" x\""}, nil},
 		{[]string{"a.js: const B=\"/api/v2\";const h=axios.create({baseURL:B});const d=id=>h.delete(`/users/${id}`);d(7)"}, []string{"/api/v2", "/users/{x}"}},
+		// the pieces of an argument that filled a function's routes, and of
+		// a value sent with unknown parts, are no routes of their own
+		{[]string{"a.js: const w=(u,p)=>{p=p||{};return fetch(u,p)};const h=e=>{w('/comments/'+e.id+'/delete',{method:'post'})};document.addEventListener('click',h);w('/comments/'+c+'/reply')"}, []string{"/comments/", "/delete", "/reply"}},
+		{[]string{"a.js: fetch('/comments/'+id+'?show_tree_lines=true')"}, []string{"/comments/", "?show_tree_lines=true"}},
+		{[]string{"a.js: w('/stories/preview',{method:'post'});function w(u,p){return fetch(u,p)}"}, nil},
+		// an argument the function does not send keeps its literals
+		{[]string{`a.js: function track(name,url){return fetch("/analytics/event",{method:"POST",body:name})}track("click","/products/"+pid+"/reviews")`}, nil},
+		{[]string{`a.js: function send(u,next){show(next);return fetch(u)}send("/orders/"+id+"/items","/checkout/"+oid+"/done")`}, []string{"/items", "/orders/"}},
 	} {
 		if _, res := run(t, c.scripts...); !slices.Equal(res.Fragments, c.want) {
 			t.Errorf("%q: fragments %q, want %q", c.scripts, res.Fragments, c.want)
