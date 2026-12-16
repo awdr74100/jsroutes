@@ -57,7 +57,7 @@ tasks:
       - task: bench:clients
 
   bench:realworld:
-    desc: Seven front ends of one app, scored against the API calls in their source
+    desc: Fifteen front ends of one app, scored against the API calls in their source
     cmds:
       - bench/realworld/build.sh
       - python3 -I bench/realworld/score.py

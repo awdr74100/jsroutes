@@ -76,12 +76,15 @@ def main():
         records = [json.loads(line) for line in out.splitlines() if line]
         built = [(r.get("method", ""), r["url"]) for r in records if r["kind"] == "built"]
         literal = literal_paths(files)
-        want = api if info["api"] == "conduit" else []
+        # all of the API, what the client calls of it where server code calls
+        # the rest, or none of it
+        want = api if info["api"] == "conduit" else info["api"] if isinstance(info["api"], list) else []
         want_paths = {w.split(" ", 1)[1] for w in want}
+        own = set(info.get("own", []))  # the app's own server: neither wanted nor noise
         got_paths = {norm(p) for _, p in built}
         got_methods = {f"{m} {norm(p)}" for m, p in built if m}
         hit_paths, hit_methods = got_paths & want_paths, set(want) & got_methods
-        noise = sorted({p for _, p in built if norm(p) not in api_paths})
+        noise = sorted({p for _, p in built if norm(p) not in api_paths | own})
         print(f"\n== {app}  [{info['bundler']}]  {len(files)} scripts")
         print(
             f"   literal paths: {len(literal & want_paths)}/{len(want_paths)}"
@@ -90,9 +93,15 @@ def main():
         )
         if noise:
             print("   noise:", noise[:12])
+        found_own = sorted({p for _, p in built if norm(p) in own})
+        if found_own:
+            print("   own server:", found_own)
         missed = sorted(want_paths - got_paths)
         if missed:
             print("   missed:", missed)
+        missed_methods = sorted(set(want) - got_methods)
+        if missed_methods:
+            print("   missed with method:", missed_methods)
         for k, v in (
             ("literal", len(literal & want_paths)),
             ("path", len(hit_paths)),
