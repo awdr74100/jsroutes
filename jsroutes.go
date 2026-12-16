@@ -111,7 +111,7 @@ func Resolve(ctx context.Context, scripts []Script, resolve func(from, spec stri
 	if resolve == nil {
 		resolve = Relative
 	}
-	r := &resolver{ctx: ctx, units: map[string]*unit{}, dup: map[string]bool{}, memo: map[memoKey][]string{}, busy: map[memoKey]bool{}, filled: map[fillKey]int{}, cyclic: map[memoKey]bool{}}
+	r := &resolver{ctx: ctx, units: map[string]*unit{}, dup: map[string]bool{}, memo: map[memoKey][]string{}, busy: map[memoKey]bool{}, filled: map[fillKey]int{}, cyclic: map[memoKey]bool{}, fed: map[*file]map[int]bool{}, sends: map[classKey]bool{}}
 	var files []*file
 	for _, f := range readAll(ctx, scripts, resolve) {
 		if f != nil {
@@ -527,7 +527,7 @@ func (sc *scan) at(f *file, i int) int {
 		(first.k == 'l' || first.k == 'r' || first.k == 's') {
 		// a single operand that is not sent builds nothing; most tokens are
 		// like this, so skip building a chain for them
-		if _, sink := sinkMethod(f, i, end); !sink {
+		if _, sink := r.sinkAt(f, i, end); !sink {
 			sc.alone(f, f.unitAt(i), i, end)
 			return i + 1
 		}
@@ -535,6 +535,9 @@ func (sc *scan) at(f *file, i int) int {
 	nodes, end := chain(f, i, len(f.ts))
 	u := f.unitAt(i)
 	method, sink, client, base := r.request(f, u, i, end, nodes != nil)
+	if next, ok := sc.fedPieces(f, u, i, end, nodes); ok {
+		return next
+	}
 
 	if sink && f.at(i-1).p(":") && r.toFunction(r.fns, f, int(f.encl[i])) {
 		// {url, method} passed to a function defined in the scripts: that
@@ -584,13 +587,33 @@ func (sc *scan) at(f *file, i int) int {
 		return i + 1 // no route: its tokens are read in turn
 	}
 	sc.base(u, nodes, i)
-	if used == 0 {
-		countLiterals(nodes, sc.standalone) // sent as written: not part of another route
-	} else {
-		countLiterals(nodes, sc.consumed)
-	}
+	sc.countKept(nodes, used)
 	sc.nested(f, i, end)
 	return max(end, i+1)
+}
+
+// countKept counts the literals of a value kept as a route: a value sent
+// as written stands for itself, and the pieces of one built - of names,
+// or of unknown parts it is sent with - are pieces of it.
+func (sc *scan) countKept(nodes []node, used int) {
+	if used == 0 && len(nodes) == 1 {
+		countLiterals(nodes, sc.standalone)
+		return
+	}
+	countLiterals(nodes, sc.consumed)
+}
+
+// fedPieces reads a call's argument, built of pieces, that filled the
+// routes a function of the scripts sends: read there, with that
+// function's base, its leading name is a base and its literals pieces.
+func (sc *scan) fedPieces(f *file, u *unit, i, end int, nodes []node) (int, bool) {
+	if !sc.r.fed[f][i] || len(nodes) < 2 {
+		return 0, false
+	}
+	sc.base(u, nodes, i)
+	countLiterals(nodes, sc.consumed)
+	sc.nested(f, i, end)
+	return max(end, i+1), true
 }
 
 // noRoute reads what is no route of its own, returning where to go on:
@@ -993,7 +1016,7 @@ func (sc *scan) alone(f *file, u *unit, i, end int) {
 // all, and the client it goes through (key and base) or the base set in
 // the request's options.
 func (r *resolver) request(f *file, u *unit, i, end int, value bool) (method string, sink bool, client string, base []string) {
-	method, sink = sinkMethod(f, i, end)
+	method, sink = r.sinkAt(f, i, end)
 	if !value {
 		return method, sink, "", nil
 	}
@@ -1301,6 +1324,9 @@ const maxRoute = 4096
 // needs a slash: a single word is a class name or a key. A base followed
 // by an unknown last segment is kept, because in measured scripts it was
 // always a record's address (/snippets/${id}).
+// scopedPackage is a scoped package's name, with or without a path in it.
+var scopedPackage = regexp.MustCompile(`^@[a-z0-9~-][a-z0-9._~-]*/[a-z0-9._~-]+(/|$)`)
+
 func shape(value string) string {
 	if len(value) > maxRoute {
 		return "" // no address is this long: a blob or a bundle's text
@@ -1324,8 +1350,8 @@ func shape(value string) string {
 	host := ""
 	if m := hostPart.FindStringSubmatch(v); m != nil {
 		host, v = m[1], m[2]
-		if strings.Contains(host, unknown) || !validHost(host) {
-			return ""
+		if strings.Contains(host, unknown) || strings.HasPrefix(v, unknown) || !validHost(host) {
+			return "" // https://v${n}.example.com: the host goes on into an unknown
 		}
 	} else if schemeOrHost.MatchString(v) {
 		return "" // an address with an unknown host
@@ -1339,6 +1365,9 @@ func shape(value string) string {
 	rooted := strings.HasPrefix(v, "/") || host != ""
 	if !rooted && strings.Contains(strings.SplitN(v, "/", 2)[0], unknown) {
 		return "" // relative to something unknown
+	}
+	if !rooted && scopedPackage.MatchString(v) {
+		return "" // @scope/name is how a package is named, not where a page sends
 	}
 	out, ok := segments(v)
 	if !ok || !routeOf(out, v, rooted) {
@@ -1356,9 +1385,11 @@ func shape(value string) string {
 
 // plainValue drops the query and fragment, which are not part of the path
 // whatever they hold. A parameter that no call made known becomes the
-// plain unknown where it fills a whole segment. It returns false when
-// undefined is written into the value, since a real call takes another
-// branch, or when such a parameter shares a segment with other text.
+// plain unknown where it fills a whole segment, or where it names a file
+// of a kind - users/{x}.json - a segment no more of the path runs into.
+// It returns false when undefined is written into the value, since a real
+// call takes another branch, or when such a parameter shares a segment
+// with other text: base + path, a host, a name built of parts.
 func plainValue(value string) (string, bool) {
 	value, _, _ = strings.Cut(value, "#")
 	value, _, _ = strings.Cut(value, "?")
@@ -1367,7 +1398,7 @@ func plainValue(value string) (string, bool) {
 	}
 	if strings.Contains(value, unknownParam) {
 		for seg := range strings.SplitSeq(value, "/") {
-			if strings.Contains(seg, unknownParam) && seg != unknownParam {
+			if strings.Contains(seg, unknownParam) && seg != unknownParam && !paramFile.MatchString(seg) {
 				return "", false
 			}
 		}
@@ -1375,6 +1406,13 @@ func plainValue(value string) (string, bool) {
 	}
 	return value, true
 }
+
+// keptText is a segment of an unknown and the text kept with it: an
+// extension after it ({x}.json) or a letter or two before it (v{x}).
+var keptText = regexp.MustCompile("^(?:" + unknown + `\.[A-Za-z0-9]{1,8}|[A-Za-z]{1,2}` + unknown + ")$")
+
+// paramFile is a segment that is a parameter and an extension: {id}.json.
+var paramFile = regexp.MustCompile("^" + regexp.QuoteMeta(unknownParam) + `\.[A-Za-z0-9]{1,8}$`)
 
 // segments splits a path into segments, with {x} for unknown parts. It
 // returns false for "..", for markup, and for a last segment of known
@@ -1397,12 +1435,19 @@ func segments(v string) ([]string, bool) {
 				// cannot be determined
 				return nil, false
 			}
-			// known text with an unknown part inside is one value:
-			// users/{x}.json, v{x}/users
+			// known text with an unknown part inside is one value. A file
+			// extension after it, or a letter or two before it, says what
+			// the server answers to and is kept - users/{x}.json, v{x}/users;
+			// a name built of parts is one unknown value
 			if !segment.MatchString(s) {
 				return nil, false
 			}
-			out = append(out, "{x}")
+			if !keptText.MatchString(s) || asset.MatchString(s) {
+				// an image or a document a request fetches - /invoices/{x}.pdf
+				// - is still a request: the record it names is kept, as {x}
+				s = unknown
+			}
+			out = append(out, strings.ReplaceAll(s, unknown, "{x}"))
 			continue
 		}
 		s = doubleBraces.ReplaceAllString(s, "{x}") // {{lng}}.json
@@ -1610,6 +1655,66 @@ func sinkMethod(f *file, i, end int) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// sinkAt is sinkMethod, and a request object the scripts make: new
+// X("post", url), where X is a class the scripts define whose code sends
+// a request. A constructor that sends nothing, or one the scripts do not
+// define - new URL("delete", base), new Option("Delete", url) - makes no
+// request.
+func (r *resolver) sinkAt(f *file, i, end int) (string, bool) {
+	if m, ok := sinkMethod(f, i, end); ok {
+		return m, true
+	}
+	if !f.at(i-1).p(",") || f.at(i-2).k != kStr || !f.at(i-3).p("(") || f.at(i-4).k != kID || !f.at(i-5).id("new") {
+		return "", false
+	}
+	v := f.at(i - 2).v
+	if m := httpMethod(v); m != "" && (v == strings.ToLower(v) || v == strings.ToUpper(v)) && r.sendsClass(f, i-4) {
+		return m, true // "Delete" is a label: a method is written in one case
+	}
+	return "", false
+}
+
+// sendsClass reports whether the name at k is a class the scripts define
+// whose code sends a request itself: it uses the global fetch - called, or
+// taken as a value to call - XMLHttpRequest or sendBeacon.
+func (r *resolver) sendsClass(f *file, k int) bool {
+	cf, c := r.classNamed(f, k)
+	if c == nil {
+		return false
+	}
+	key := classKey{cf, c.lo}
+	if s, ok := r.sends[key]; ok {
+		return s
+	}
+	s := false
+	for j := c.lo; j < c.hi && j < len(cf.ts) && !s; j++ {
+		t := cf.ts[j]
+		s = t.id("fetch") && globalName(cf, j) || t.id("XMLHttpRequest") || t.id("sendBeacon") && cf.at(j+1).p("(")
+	}
+	r.sends[key] = s
+	return s
+}
+
+// globalName reports whether the name at j is the global it names - fetch,
+// window.fetch, globalThis.fetch - and not a member of something else or
+// a method the code defines: this.fetch(), fetch() { ... }.
+func globalName(f *file, j int) bool {
+	if prev := f.at(j - 1); prev.p(".") || prev.p("?.") {
+		o := f.at(j - 2)
+		return (o.id("window") || o.id("globalThis") || o.id("self")) && !f.at(j-3).p(".")
+	}
+	if f.at(j+1).p("(") && f.at(f.closing(j+1)+1).p("{") {
+		return false // a method of the class's own
+	}
+	return true
+}
+
+// classKey names a class by its file and start.
+type classKey struct {
+	f  *file
+	lo int
 }
 
 // describesRequest reports whether the object at open may describe a

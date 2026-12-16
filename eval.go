@@ -76,6 +76,8 @@ type node struct {
 // resolver indexes every unit of the scripts by key and caches the value
 // of each name, so a name used a thousand times is evaluated once.
 type resolver struct {
+	fed            map[*file]map[int]bool // call arguments that filled a function's routes, by file and start
+	sends          map[classKey]bool      // whether a class's code sends a request, read once
 	ctx            context.Context
 	units          map[string]*unit
 	dup            map[string]bool // keys defined by more than one unit: ambiguous

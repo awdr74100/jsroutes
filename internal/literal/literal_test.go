@@ -19,6 +19,10 @@ func TestPaths(t *testing.T) {
 		{`x("/api/v2/")`, []string{"/api/v2/"}},
 		{`x("/projects/{projectId}/tasks");y("/users/:id");z("/locales/{{lng}}/ns")`, []string{"/projects/{x}/tasks", "/users/{x}", "/locales/{x}/ns"}},
 		{`x("/a/{x y}/b")`, nil},
+		// a host whose port or a part after a dot is filled in: the path is
+		// written whole; a host filled in whole is another service
+		{"fetch(`http://localhost:${port}/api/x`);g(`https://api.${env}.example.com/v1/items`)", []string{"/api/x", "/v1/items"}},
+		{"o={url:`https://${n}/v1/lb/${t.id}`}", nil},
 		// not routes: static assets, a protocol-relative host, system
 		// paths, no letters, a path with ..
 		{`x("/logo.png");y("/main.js");z("/app.css")`, nil},

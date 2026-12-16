@@ -164,7 +164,9 @@ Headers you give are only ever sent to the page's own site.
   ofetch and `$fetch`, wretch, superagent, jQuery, Angular `HttpClient`,
   openapi-fetch, RTK Query, tRPC, GraphQL
   clients, `EventSource`, `WebSocket`, `sendBeacon`, and forms - in the
-  page's HTML and those a script renders.
+  page's HTML and those a script renders; a request object made with its
+  method (`new FetchRequest("post", url)`, as Rails' request.js writes it)
+  where the scripts define the class and it sends.
 - **Your own code:** constants across files, client instances shared
   between modules, wrapper functions a few levels deep, interceptors that
   add a base URL, environment-variable fallbacks.

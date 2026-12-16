@@ -39,6 +39,125 @@ type fn struct {
 	fetch    bool                      // it only forwards its arguments to fetch
 	sinks    []sink
 	calls    []call
+	seen     *fnSeen // what its body says of each parameter, read once
+}
+
+// fnSeen is what a function's body says of its parameters, worked out
+// once whatever the number of calls read: a call is read for each, and
+// reading the body again for each would cost calls times its size.
+type fnSeen struct {
+	defaulted map[string]bool
+	writes    map[string][]methodWrite
+}
+
+// methodWrite is how a function's body sets an options parameter's
+// method: to a value written ('='), to one where the call set none ('|'),
+// or in a way that cannot be read ('?').
+type methodWrite struct {
+	kind  byte
+	value string
+}
+
+func (g *fn) seenOf() *fnSeen {
+	if g.seen == nil {
+		g.seen = &fnSeen{defaulted: map[string]bool{}, writes: map[string][]methodWrite{}}
+	}
+	return g.seen
+}
+
+// isDefaulted is defaulted, read once per parameter.
+func (g *fn) isDefaulted(p string) bool {
+	s := g.seenOf()
+	d, ok := s.defaulted[p]
+	if !ok {
+		d = defaulted(g.u, p)
+		s.defaulted[p] = d
+	}
+	return d
+}
+
+// methodWrites is what the body writes to a parameter's method, in order,
+// read once per parameter.
+func (g *fn) methodWrites(p string) []methodWrite {
+	s := g.seenOf()
+	w, ok := s.writes[p]
+	if !ok {
+		w = methodWritesOf(g.u, p)
+		s.writes[p] = w
+	}
+	return w
+}
+
+// methodWritesOf reads what u writes to name's method: name.method = "POST",
+// name.method = name.method || "DELETE" (and ??, ||=, ??=),
+// Object.assign(name, {method: "PUT"}). A write it cannot read - another
+// value, another object merged in - leaves the method unknown.
+func methodWritesOf(u *unit, name string) []methodWrite {
+	f := u.f
+	var out []methodWrite
+	for _, i32 := range u.toks {
+		i := int(i32)
+		if !f.ts[i].id(name) || f.at(i-1).p(".") || f.at(i-1).p("?.") {
+			continue
+		}
+		switch {
+		case f.at(i+1).p(".") && f.at(i+2).id("method"):
+			out = appendWrite(out, f, name, i+3)
+		case f.at(i+1).p("[") && f.at(i+2).is(kStr, "method") && f.at(i+3).p("]"):
+			out = appendWrite(out, f, name, i+4)
+		case f.at(i-1).p("(") && f.at(i-2).id("assign") && f.at(i-3).p(".") && f.at(i-4).id("Object") && f.at(i+1).p(","):
+			out = appendAssigned(out, f, i+2)
+		}
+	}
+	return out
+}
+
+// appendWrite reads the assignment at j to name.method, if there is one.
+func appendWrite(out []methodWrite, f *file, name string, j int) []methodWrite {
+	ends := func(k int) bool {
+		t := f.at(k)
+		return t.p(";") || t.p("}") || t.p(",") || t.p(")") || t.k == kID || k >= len(f.ts)
+	}
+	switch op := f.at(j); {
+	case op.p("=") && f.at(j+1).k == kStr && ends(j+2):
+		return append(out, methodWrite{'=', f.at(j + 1).v})
+	case op.p("=") && f.at(j+1).id(name) && f.at(j+2).p(".") && f.at(j+3).id("method") &&
+		(f.at(j+4).p("||") || f.at(j+4).p("??")) && f.at(j+5).k == kStr && ends(j+6):
+		return append(out, methodWrite{'|', f.at(j + 5).v})
+	case (op.p("||=") || op.p("??=")) && f.at(j+1).k == kStr && ends(j+2):
+		return append(out, methodWrite{'|', f.at(j + 1).v})
+	case op.p("=") || op.p("||=") || op.p("??=") || op.p("&&=") || op.p("+="):
+		return append(out, methodWrite{kind: '?'})
+	}
+	return out // read, not written
+}
+
+// appendAssigned reads what Object.assign(name, X) does to the method: an
+// object literal sets the method it writes, or none; anything else may set
+// any.
+func appendAssigned(out []methodWrite, f *file, j int) []methodWrite {
+	if !f.at(j).p("{") {
+		return append(out, methodWrite{kind: '?'})
+	}
+	end := f.closing(j)
+	for k := j + 1; k < end; k++ {
+		if int(f.encl[k]) != j {
+			continue
+		}
+		t := f.ts[k]
+		switch {
+		case t.p("..."):
+			return append(out, methodWrite{kind: '?'})
+		case (t.id("method") || t.is(kStr, "method")) && f.at(k+1).p(":"):
+			if f.at(k+2).k == kStr && (f.at(k+3).p(",") || k+3 == end) {
+				return append(out, methodWrite{'=', f.at(k + 2).v})
+			}
+			return append(out, methodWrite{kind: '?'})
+		case t.id("method") && (f.at(k+1).p(",") || k+1 == end):
+			return append(out, methodWrite{kind: '?'}) // {method}: a name's value
+		}
+	}
+	return out
 }
 
 // sink is a request a function sends: its address, position and method.
@@ -523,10 +642,55 @@ func (r *resolver) callsIn(f *file, fns map[fnKey]*fn, byScope map[*unit]*fn, ca
 		}
 		called[g] = true
 		if u := f.unitAt(i); !within(byScope, u, c) {
-			r.fill(fns, g, r.givenBy(f, u, c), emit, filled, 0)
+			var paths []string
+			counted := func(f *file, at int, path, method string, query []string) {
+				paths = append(paths, path)
+				emit(f, at, path, method, query)
+			}
+			in := r.givenBy(f, u, c)
+			r.fill(fns, g, in, counted, filled, 0)
+			r.feeds(f, c, in, paths)
 		}
 	}
 	return true
+}
+
+// feeds records the arguments of a call whose value is in the routes it
+// filled. One built of pieces - '/comments/' + id + '/reply' - is part of
+// the route the function sends, and its pieces no routes of their own; an
+// argument the function does not send keeps its literals.
+func (r *resolver) feeds(f *file, c call, in given, paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	for k := range c.args {
+		if k >= len(in.vals) || !inRoutes(in.vals[k], paths) {
+			continue
+		}
+		if r.fed[f] == nil {
+			r.fed[f] = map[int]bool{}
+		}
+		r.fed[f][c.spans[k][0]] = true
+	}
+}
+
+// inRoutes reports whether one of an argument's values, its unknown parts
+// as {x}, is in one of the routes.
+func inRoutes(vals, paths []string) bool {
+	for _, v := range vals {
+		v, _, _ = strings.Cut(v, "?")
+		v, _, _ = strings.Cut(v, "#")
+		v = strings.NewReplacer(unknown, "{x}", unknownParam, "{x}", absent, "").Replace(v)
+		if len(strings.Trim(v, "/{}x")) < 2 {
+			continue // no text of its own to find
+		}
+		for _, p := range paths {
+			if strings.Contains(p, v) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // body records the requests and calls in a function's body. It returns
@@ -557,7 +721,7 @@ func (r *resolver) body(fns map[fnKey]*fn, g *fn) bool {
 func (r *resolver) sinkIn(fns map[fnKey]*fn, g *fn, i int) (sink, bool) {
 	f := g.u.f
 	nodes, end := chain(f, i, g.u.hi)
-	method, ok := sinkMethod(f, i, end)
+	method, ok := r.sinkAt(f, i, end)
 	fetches := ok && (f.at(i-2).id("fetch") || f.at(i-2).id("$fetch"))
 	if !ok && r.callsFetch(fns, f, i) {
 		method, ok, fetches = fetchMethod(f, end), true, true
@@ -944,7 +1108,14 @@ func (r *resolver) fill(fns map[fnKey]*fn, g *fn, in given, emit func(*file, int
 		if inner == nil || inner == g {
 			continue
 		}
-		r.fill(fns, inner, r.givenBy(g.u.f, g.u.f.unitAt(c.at), c), emit, filled, depth+1)
+		var paths []string
+		counted := func(f *file, at int, path, method string, query []string) {
+			paths = append(paths, path)
+			emit(f, at, path, method, query)
+		}
+		in := r.givenBy(g.u.f, g.u.f.unitAt(c.at), c)
+		r.fill(fns, inner, in, counted, filled, depth+1)
+		r.feeds(g.u.f, c, in, paths)
 	}
 }
 
@@ -1040,6 +1211,60 @@ func httpMethods(vals []string) []string {
 	return out
 }
 
+// param puts in env what the call gives the parameter p at k: its value,
+// the members of an object passed, and what the body writes to its method.
+func (g *fn) param(env map[string][]string, in given, k int, p string) {
+	have := in.vals != nil && k < len(in.vals)
+	fixed := g.u.bound[p] == 1 || g.isDefaulted(p)
+	switch {
+	case p == "":
+		return
+	case !fixed:
+		env[p] = []string{unknownParam}
+		return
+	case in.vals != nil && k >= len(in.vals):
+		env[p] = []string{absent}
+	case have && in.vals[k] != nil:
+		env[p] = in.vals[k]
+	default:
+		env[p] = []string{unknownParam}
+	}
+	if have && in.objs[k] != nil {
+		members(env, p, in.objs[k])
+	}
+	written(env, p, g.methodWrites(p))
+}
+
+// written applies what the body writes to an options parameter's method,
+// in order, to what the call gave: a value written stands; a fallback
+// stands where the call set none; a write that cannot be read leaves the
+// method unknown, so that none is printed rather than a wrong one.
+func written(env map[string][]string, p string, writes []methodWrite) {
+	if len(writes) == 0 {
+		return
+	}
+	cur := env[p+".method"]
+	if cur == nil && slices.Equal(env[p], []string{absent}) {
+		cur = []string{absent} // no options passed: no method set
+	}
+	for _, w := range writes {
+		switch w.kind {
+		case '=':
+			cur = []string{w.value}
+		case '|':
+			if slices.Equal(cur, []string{absent}) {
+				cur = []string{w.value}
+			}
+		default:
+			cur = nil
+		}
+	}
+	if cur == nil {
+		cur = []string{unknownParam}
+	}
+	env[p+".method"] = cur
+}
+
 // members puts o.url and the like in env, read where an object literal
 // was passed as o. A literal that sets no method leaves o.method undefined.
 func members(env map[string][]string, p string, o *objectArg) {
@@ -1060,20 +1285,7 @@ func (g *fn) env(in given) (map[string][]string, string) {
 	method := ""
 	have := func(k int) bool { return in.vals != nil && k < len(in.vals) }
 	for k, p := range g.params {
-		switch {
-		case p == "":
-		case g.u.bound[p] != 1:
-			env[p] = []string{unknownParam}
-		case in.vals != nil && k >= len(in.vals):
-			env[p] = []string{absent}
-		case have(k) && in.vals[k] != nil:
-			env[p] = in.vals[k]
-		default:
-			env[p] = []string{unknownParam}
-		}
-		if have(k) && in.objs[k] != nil && g.u.bound[p] == 1 {
-			members(env, p, in.objs[k])
-		}
+		g.param(env, in, k, p)
 	}
 	said := map[string]bool{}
 	for _, k := range slices.Sorted(maps.Keys(g.patterns)) {
@@ -1105,6 +1317,61 @@ func (g *fn) env(in given) (map[string][]string, string) {
 		}
 	}
 	return env, method
+}
+
+// defaulted reports whether every assignment to the parameter name in u
+// only gives it a default where the call gave none - name = name || {},
+// name = name ?? {}, name ||= {}, name ??= {}, if (!name) name = {} - an
+// object that sets no method: where the call gives one, its value stands.
+func defaulted(u *unit, name string) bool {
+	f := u.f
+	n := 0
+	for _, i32 := range u.toks {
+		i := int(i32)
+		if !f.ts[i].id(name) || f.at(i-1).p(".") || f.at(i-1).p("?.") {
+			continue
+		}
+		switch next := f.at(i + 1); {
+		case next.p("||=") || next.p("??="):
+			if !emptyOptions(f, i+2) {
+				return false
+			}
+		case next.p("="):
+			or := f.at(i+2).id(name) && (f.at(i+3).p("||") || f.at(i+3).p("??")) && emptyOptions(f, i+4)
+			guarded := f.at(i-1).p(")") && f.at(i-2).id(name) && f.at(i-3).p("!") && f.at(i-4).p("(") && f.at(i-5).id("if") && emptyOptions(f, i+2)
+			if !or && !guarded {
+				return false
+			}
+		default:
+			continue
+		}
+		n++
+	}
+	return n > 0 && u.bound[name] <= n+1
+}
+
+// emptyOptions reports whether the expression at i is an object literal,
+// ending its statement, that sets no method.
+func emptyOptions(f *file, i int) bool {
+	if !f.at(i).p("{") {
+		return false
+	}
+	end := f.closing(i)
+	if after := f.at(end + 1); !after.p(";") && !after.p("}") && !after.p(",") && !after.p(")") && after.k != kID {
+		return false
+	}
+	for j := i + 1; j < end; j++ {
+		if int(f.encl[j]) != i {
+			continue
+		}
+		if t := f.ts[j]; (t.id("method") || t.is(kStr, "method")) && (f.at(j+1).p(":") || f.at(j+1).p(",") || f.at(j+1).p("}")) {
+			return false
+		}
+		if f.ts[j].p("...") {
+			return false
+		}
+	}
+	return true
 }
 
 // scope holds the values a call gave a function's parameters while its
