@@ -47,6 +47,8 @@ type Page struct {
 	Base     *url.URL
 	Scripts  []jsroutes.Script
 	Warnings []error
+	// Imports is the page's import maps: what a module specifier loads.
+	Imports *ImportMap
 }
 
 // Fetcher fetches pages and their scripts. It is safe for concurrent use
@@ -207,7 +209,10 @@ func (f *Fetcher) Page(ctx context.Context, at string) (*Page, error) {
 		pg.private = got.private
 	}
 	doc := readHTML(ctx, got.body, got.at)
-	g.out.URL, g.out.Base = got.at, doc.base
+	g.out.URL, g.out.Base, g.out.Imports = got.at, doc.base, &ImportMap{}
+	for _, m := range doc.maps {
+		g.out.Imports.add(m, doc.base)
+	}
 	g.queue = &queue{seen: map[string]bool{}, tried: map[string]bool{}, good: map[string]bool{}, max: 2 * max(f.opts.MaxRequests, 1)}
 	g.idSeen, g.have = map[string]bool{}, map[string]bool{}
 	for _, src := range doc.srcs {
@@ -221,6 +226,13 @@ func (f *Fetcher) Page(ctx context.Context, at string) (*Page, error) {
 	if code := formsScript(doc.forms, doc.base, got.at); code != "" {
 		s := jsroutes.Script{URL: shown(got.at) + "#forms", Source: code}
 		g.out.Scripts = append(g.out.Scripts, s)
+	}
+	// every module the import map names is one the page may load: a
+	// loader may import them by the keys the map lists, as a bundler's
+	// runtime loads the chunks its map lists. After the page's own
+	// scripts, which say what is loaded first.
+	for _, addr := range g.out.Imports.addresses() {
+		g.push(doc.base, addr, true)
 	}
 	g.run(ctx)
 	return g.out, nil
@@ -310,8 +322,20 @@ func (g *gather) maxIDs() int { return min(4*max(g.f.opts.MaxRequests, 1), 10000
 // once: a new runtime against known ids, a new id against known runtimes.
 func (g *gather) read(s jsroutes.Script, from *url.URL) {
 	l := jsroutes.ReadLoads(s.Source)
+	// a bare import the import map names loads the file it maps to, and is
+	// not tried as a path besides; one it does not name may still be a
+	// bundle's file, named relative to a directory
+	mapped := map[string]bool{}
+	for _, spec := range l.Imports {
+		if addr, ok := g.out.Imports.Resolve(spec, s.URL); ok {
+			mapped[spec] = !urlLike(spec)
+			g.push(from, addr, false)
+		}
+	}
 	for _, name := range l.Files {
-		g.push(from, name, false)
+		if !mapped[name] {
+			g.push(from, name, false)
+		}
 	}
 	var fresh []string
 	for _, id := range l.IDs {

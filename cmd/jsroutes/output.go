@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/awdr74100/jsroutes"
+	"github.com/awdr74100/jsroutes/internal/fetch"
 	"github.com/awdr74100/jsroutes/internal/literal"
 )
 
@@ -28,8 +29,15 @@ type record struct {
 // report returns the routes the scripts build and, when literals is set,
 // their literal paths, minus literals that are only fragments of a built
 // route.
-func report(ctx context.Context, scripts []jsroutes.Script, base *url.URL, page string, literals bool) []record {
-	res := jsroutes.Resolve(ctx, scripts, nil)
+func report(ctx context.Context, scripts []jsroutes.Script, base *url.URL, page string, literals bool, imports *fetch.ImportMap) []record {
+	// a module the page's import map names is the file it maps to
+	resolve := func(from, spec string) string {
+		if addr, ok := imports.Resolve(spec, from); ok {
+			return addr
+		}
+		return jsroutes.Relative(from, spec)
+	}
+	res := jsroutes.Resolve(ctx, scripts, resolve)
 	var out []record
 	for _, r := range res.Routes {
 		out = append(out, record{URL: address(base, r.Path), Method: r.Method, Kind: "built", Source: r.From, Page: page, Query: r.Query, Body: r.Body})

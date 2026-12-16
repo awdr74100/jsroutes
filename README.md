@@ -153,7 +153,9 @@ Headers you give are only ever sent to the page's own site.
 
 - **Bundles:** webpack 3, 4 and 5 (including the newest export format),
   Vite and Rollup, esbuild, Turbopack; lazy chunks named by a bundler's
-  runtime, Next.js build manifests, React Router manifests.
+  runtime, Next.js build manifests, React Router manifests; ES modules
+  named by an import map (Rails' default, and the import-map polyfill),
+  each module it lists fetched and linked through it.
 - **Frameworks:** React, Next.js, Vue, Nuxt, Angular, Svelte and
   SvelteKit, React Router, SolidStart, Qwik, Astro islands, plain pages
   with jQuery. Calls a framework makes on its server - loaders, server

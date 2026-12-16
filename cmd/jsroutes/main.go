@@ -267,7 +267,7 @@ func (c *config) read(ctx context.Context, stdin io.Reader, stderr io.Writer, ou
 				base = withoutUser(b)
 			}
 		}
-		for _, r := range report(ctx, scripts, base, "", !c.built) {
+		for _, r := range report(ctx, scripts, base, "", !c.built, nil) {
 			out.emit(r)
 		}
 		return code
@@ -355,7 +355,7 @@ func (c *config) readPage(ctx context.Context, f *fetch.Fetcher, at string) (res
 	}
 	defer c.reading.Release(n)
 	base, shown := withoutUser(page.Base), withoutUser(page.URL)
-	return result{records: report(ctx, page.Scripts, base, shown.String(), !c.built), warnings: page.Warnings}
+	return result{records: report(ctx, page.Scripts, base, shown.String(), !c.built, page.Imports), warnings: page.Warnings}
 }
 
 // withoutUser returns a copy of u without userinfo, so output never
