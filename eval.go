@@ -118,6 +118,7 @@ type resolver struct {
 	made           map[place]reached                    // what can be done to each instance made: see instanceUses
 	dyn            map[*file]bool                       // files with with or a direct eval: see dynamic
 	newInsts       map[place]*instance                  // each new C(...) agreeOn reads: see madeInstance
+	framework      map[boundParam]bool                  // parameters read as the framework's own client: see frameworkClient
 	paths          map[string]bool                      // member paths the scripts assign to: see memberWritten
 	changedNames   map[*file]map[boundName]bool         // names whose object something changes from outside: see changed
 	replaced       map[*file]map[methodKey]bool         // methods a file replaces: C.prototype.m = ..., this.m = ... in C

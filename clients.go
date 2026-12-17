@@ -414,17 +414,124 @@ func (r *resolver) agreeOn(cf *file, c *class, field string, i int) bool {
 
 // frameworkClient reports whether the client given at a is the
 // framework's own: a parameter the reader reads as a client with no base
-// (handedIn), whose base no script sets.
+// (handedIn), whose base no script sets. The function may only hand it,
+// whole, to constructors that keep it as it was given: any other use -
+// a write to its defaults, an interceptor, a helper it is passed to - may
+// set the base the instance sends through.
 func (r *resolver) frameworkClient(f *file, a span) bool {
 	if a.hi != a.lo+1 || f.at(a.lo).k != kID {
 		return false
 	}
 	name := f.at(a.lo).v
-	if o := f.unitAt(a.lo).owner(name); o == nil || !o.fn || !o.bindsParam(name) {
+	o := f.unitAt(a.lo).owner(name)
+	if o == nil || !o.fn || !o.bindsParam(name) {
 		return false
 	}
-	base, known := r.clientOf(f, a, nil, nil, 0)
-	return known && base == nil
+	key := boundParam{o, name}
+	if v, ok := r.framework[key]; ok {
+		return v
+	}
+	if r.framework == nil {
+		r.framework = map[boundParam]bool{}
+	}
+	r.framework[key] = false // asked again while it is read: unknown
+	v := r.onlyConstructed(o, name)
+	if v {
+		base, known := r.clientOf(f, a, nil, nil, 0)
+		v = known && base == nil
+	}
+	r.framework[key] = v
+	return v
+}
+
+// boundParam names a parameter of a function.
+type boundParam struct {
+	u    *unit
+	name string
+}
+
+// onlyConstructed reports whether every use of the parameter name of u,
+// past its own declaration, is a whole argument of new C(...) for a class
+// C whose constructor gives that argument whole to a field it keeps safe.
+func (r *resolver) onlyConstructed(u *unit, name string) bool {
+	f := u.f
+	return r.everyUse(u, name, func(j int) bool {
+		if j < u.def.lo {
+			return true
+		}
+		open, ok := r.argOpen(f, j)
+		if !ok || !f.at(open-2).id("new") || f.at(open-1).k != kID || f.at(open-3).p(".") {
+			return false
+		}
+		cf, c := r.classNamed(f, open-1)
+		if c == nil {
+			return false
+		}
+		info := r.classInfoOf(cf, c)
+		if !info.ok {
+			return false
+		}
+		if info.ctor == nil {
+			return true // no constructor of its own: the argument is not read
+		}
+		k := argIndex(f, open, j)
+		if k >= len(info.ctor.def.params) || info.ctor.def.params[k] == "" {
+			return false
+		}
+		param := info.ctor.def.params[k]
+		field := ""
+		kept := r.everyUse(info.ctor, param, func(i int) bool {
+			if i < info.ctor.def.lo {
+				return true
+			}
+			if fl := givenWhole(cf, i); fl != "" && (field == "" || field == fl) {
+				field = fl
+				return true
+			}
+			return false
+		})
+		return kept && (field == "" || info.safeFor(field))
+	})
+}
+
+// argOpen returns the parenthesis of the call the name at j is a whole
+// argument of: ( or , before it, ) or , after it.
+func (r *resolver) argOpen(f *file, j int) (int, bool) {
+	if next := f.at(j + 1); !next.p(")") && !next.p(",") {
+		return 0, false
+	}
+	for k := j - 1; k >= 0; {
+		if r.over() {
+			return 0, false
+		}
+		t := f.at(k)
+		switch {
+		case t.p("("):
+			return k, true
+		case t.p(")") || t.p("]") || t.p("}"):
+			p := int(f.pair[k])
+			if p >= k {
+				return 0, false
+			}
+			k = p - 1
+		case t.p(";") || t.p("{") || t.p("["):
+			return 0, false
+		case k == j-1 && !t.p(","):
+			return 0, false
+		default:
+			k--
+		}
+	}
+	return 0, false
+}
+
+// givenWhole returns the field the name at i is given to as a statement
+// of its own - this.field = name - or "".
+func givenWhole(f *file, i int) string {
+	if f.at(i-1).p("=") && f.at(i-2).k == kID && f.at(i-3).p(".") && f.at(i-4).id("this") && stmtEnd(f.at(i+1)) {
+		return f.at(i - 2).v
+	}
+	return ""
 }
 
 // madeInstance is the instance new C(...) at at makes, one for every field read
