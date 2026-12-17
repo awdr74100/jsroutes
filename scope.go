@@ -13,6 +13,7 @@ import (
 // top level), computed once so structural queries never rescan the
 // script.
 type file struct {
+	late    func() bool // whether the deadline has passed, asked by the passes that read the file; nil when there is none
 	key     string
 	ts      []tok
 	pair    []int32
@@ -1063,4 +1064,11 @@ func (u *unit) bindsParam(name string) bool {
 	u.paramIndex(name)
 	_, ok := u.paramAt[name]
 	return ok
+}
+
+// gone reports, every few thousand tokens, whether the deadline has passed
+// while a pass reads the file at i: the file is then dropped whole, so a
+// pass may stop where it is.
+func (f *file) gone(i int) bool {
+	return i&4095 == 4095 && f.late != nil && f.late()
 }

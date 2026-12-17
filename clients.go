@@ -330,6 +330,9 @@ func (r *resolver) unreadThis(f *file, at int, names []string) bool {
 	if len(names) != 2 {
 		return false
 	}
+	if c.hooked[names[1]] {
+		return true // an interceptor can send the request anywhere
+	}
 	for depth := 0; c != nil && depth <= maxSupers; depth++ {
 		if sp, ok := c.fields[names[1]]; ok {
 			if depth == 0 && sp.hi == sp.lo+1 && cf.at(sp.lo).k == kID {
@@ -361,67 +364,67 @@ func (r *resolver) givenBased(cf *file, c *class, field string, i int) bool {
 	return !ok
 }
 
-// agreed is what agreedClient found for a field of a class.
-type agreed struct {
-	base []string
-	ok   bool
-}
-
 // agreedClient is the base of the client the field given the
-// constructor's parameter at i holds, read with no instance: whatever
-// instance a method is called on, its field holds what some new C(...) of
-// the class in the scripts passed, so where they all pass clients of one
-// base - or the scripts make none, as a framework makes services, with no
-// base - that is the base. ok is false where they differ or one cannot be
-// read, and where the class hands the client on to code that could change
-// its base. It is read once for each field of a class.
+// constructor's parameter at i holds, read with no instance. Only one
+// answer is trusted, the one the inputs measured need: none, where the
+// scripts make no instance of the class, as a framework makes services,
+// or every instance they make is given the framework's own client - a
+// parameter of a function only the framework calls - and is used only as
+// instanceUses allows. A base passed by the scripts is never trusted: no
+// input measured needs one, and each round of review found another way
+// to change it. ok is false otherwise. It is read once for each field.
 func (r *resolver) agreedClient(cf *file, c *class, field string, i int) ([]string, bool) {
 	key := fieldKey{classKey{cf, c.lo}, field}
 	if a, ok := r.agreed[key]; ok {
-		return a.base, a.ok
+		return nil, a
 	}
 	if r.agreed == nil {
-		r.agreed = map[fieldKey]agreed{}
+		r.agreed = map[fieldKey]bool{}
 	}
-	r.agreed[key] = agreed{nil, false} // asked again while it is read: unknown
-	base, ok := r.agreeOn(cf, c, field, i)
-	r.agreed[key] = agreed{base, ok}
-	return base, ok
+	r.agreed[key] = false // asked again while it is read: unknown
+	ok := r.agreeOn(cf, c, field, i)
+	r.agreed[key] = ok
+	return nil, ok
 }
 
-func (r *resolver) agreeOn(cf *file, c *class, field string, i int) (base []string, ok bool) {
+func (r *resolver) agreeOn(cf *file, c *class, field string, i int) bool {
 	ctor := ctorUnit(cf, i, c)
 	if ctor == nil {
-		return nil, true
+		return true
 	}
 	param := cf.at(i).v
 	k := ctor.paramIndex(param)
 	if k < 0 || cf.unitAt(i).owner(param) != ctor {
-		return nil, true
+		return true
 	}
 	info := r.classInfoOf(cf, c)
 	if !info.safeFor(field) || !r.paramGiven(ctor, param, field) {
-		return nil, false
+		return false
 	}
-	first := true
 	for _, at := range r.newCalls(cf)[c.lo] {
 		if r.over() || !r.instanceSafe(cf, at, info, fieldKey{classKey{cf, c.lo}, field}) {
-			return nil, false
+			return false
 		}
-		var b []string
-		if a, passed := r.ctorArg(r.madeInstance(cf, at, c), k); passed {
-			var known bool
-			if b, known = r.clientOf(cf, a, nil, nil, 0); !known || !r.clientSafe(cf, a) {
-				return nil, false
-			}
-		}
-		if first {
-			base, first = b, false
-		} else if !slices.Equal(base, b) {
-			return nil, false
+		if a, passed := r.ctorArg(r.madeInstance(cf, at, c), k); passed && !r.frameworkClient(cf, a) {
+			return false
 		}
 	}
-	return base, true
+	return true
+}
+
+// frameworkClient reports whether the client given at a is the
+// framework's own: a parameter the reader reads as a client with no base
+// (handedIn), whose base no script sets.
+func (r *resolver) frameworkClient(f *file, a span) bool {
+	if a.hi != a.lo+1 || f.at(a.lo).k != kID {
+		return false
+	}
+	name := f.at(a.lo).v
+	if o := f.unitAt(a.lo).owner(name); o == nil || !o.fn || !o.bindsParam(name) {
+		return false
+	}
+	base, known := r.clientOf(f, a, nil, nil, 0)
+	return known && base == nil
 }
 
 // madeInstance is the instance new C(...) at at makes, one for every field read
@@ -489,8 +492,10 @@ func (r *resolver) classInfoOf(f *file, c *class) *classInfo {
 	computed := r.membersOf(f, c, info)
 	ok := c.super == "" && c.name != "" && !computed && !r.dynamic(f)
 	if ok && len(r.newCalls(f)[c.lo]) > 0 {
+		// a classic script's global is not: any script, or code made from
+		// a string, can reach it
 		o := f.unitAt(c.lo - 1).owner(c.name)
-		ok = o != nil && o.bound[c.name] == 1 && !exports(o, c.name) && !r.sharedGlobal(o, c.name) &&
+		ok = o != nil && !classicTop(o) && o.bound[c.name] == 1 && !exports(o, c.name) &&
 			r.everyUse(o, c.name, func(j int) bool {
 				return newAt(f, j) || classNameAt(f, j) || staticCall(f, j, info.statics)
 			})
@@ -557,7 +562,9 @@ func stepOver(f *file, j int) int {
 // used as fieldUseSafe says, or that field is unsafe. this alone may only
 // declare a field, f(this, "name", void 0), as compilers write it;
 // anything else - this handed on, this[k], this.constructor,
-// this.prototype, this.__proto__ - makes every field unsafe.
+// this.prototype, this.__proto__ - makes every field unsafe. Every this
+// in the body counts, a function's inside it too: none of the inputs
+// measured needs one told apart.
 func (r *resolver) thisUses(f *file, c *class, info *classInfo) {
 	type use struct {
 		j, at, end int
@@ -570,9 +577,12 @@ func (r *resolver) thisUses(f *file, c *class, info *classInfo) {
 			info.unsafe[""] = true
 			return
 		}
-		if k := ownThisEnds(f, c, j); k > j {
-			j = k - 1 // a class or function of its own: its this is not the instance
-			continue
+		if f.ts[j].id("class") && j > c.lo {
+			// a class inside: none of the inputs measured has one, and
+			// reading it whole as well would make nested classes cost the
+			// square of their depth
+			info.unsafe[""] = true
+			return
 		}
 		if !f.ts[j].id("this") {
 			continue
@@ -598,41 +608,10 @@ func (r *resolver) thisUses(f *file, c *class, info *classInfo) {
 			info.unsafe[""] = true // a name the class does not define: inherited, the prototype's, anything
 			return
 		}
-		if !fieldUseSafe(f, u.j, u.at, u.path, u.end) {
+		if !fieldUseSafe(f, u.j, u.path, u.end) {
 			info.unsafe[u.name] = true
 		}
 	}
-}
-
-// ownThisEnds returns where the body ends of a class, a function, or a
-// method of an object literal that starts at j inside the class c - each
-// with a this of its own - or j where none starts there. Arrows keep the
-// this around them, and the class's own methods are its body.
-func ownThisEnds(f *file, c *class, j int) int {
-	t := f.ts[j]
-	end := j
-	switch {
-	case t.id("class"):
-		for k := j + 1; k < c.hi && k < j+16; k++ {
-			if f.ts[k].p("{") && classBody(f, k) {
-				end = f.closing(k) + 1
-				break
-			}
-		}
-	case t.id("function"):
-		k := j + 1
-		for k < c.hi && !f.ts[k].p("(") && k < j+4 {
-			k++
-		}
-		if f.at(k).p("(") && f.at(f.closing(k)+1).p("{") {
-			end = f.closing(f.closing(k)+1) + 1
-		}
-	case (t.k == kID || t.k == kStr || t.k == kNum) && f.at(j+1).p("(") && f.at(f.closing(j+1)+1).p("{"):
-		if e := int(f.encl[j]); e >= 0 && e != c.lo-1 && f.ts[e].p("{") && objectOpen(f, e) {
-			end = f.closing(f.closing(j+1)+1) + 1 // {m() {...}}: an object's method
-		}
-	}
-	return min(end, c.hi) // a body left open ends with the class
 }
 
 // fieldDeclared reports whether this at j is handed to a helper that
@@ -778,52 +757,6 @@ func (f *file) esModule() bool {
 	return f.module > 0
 }
 
-// sharedGlobal reports whether a name bound at the top of a classic script
-// - not a module - is named by another script or as a member of the
-// global object: every classic script shares those names.
-func (r *resolver) sharedGlobal(o *unit, name string) bool {
-	return classicTop(o) && (r.globalUse(name) || r.codeMade())
-}
-
-// codeMade reports whether a script runs code made from a string in the
-// global scope: Function(...) or new Function(...), eval reached other
-// than by a direct call - (0, eval)(...), window.eval(...), e = eval - or
-// setTimeout or setInterval given a string. That code reaches every
-// global. The scripts are read once.
-func (r *resolver) codeMade() bool {
-	if r.fromStrings != 0 {
-		return r.fromStrings > 0
-	}
-	r.fromStrings = -1
-	for _, f := range r.files {
-		for j, t := range f.ts {
-			if r.over() || codeFromString(f, j, t) {
-				r.fromStrings = 1
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// codeFromString reports whether the token t at j runs code made from a
-// string in the global scope, as codeMade counts it.
-func codeFromString(f *file, j int, t tok) bool {
-	if t.k != kID {
-		return false
-	}
-	switch t.v {
-	case "Function":
-		return f.at(j+1).p("(") && !f.at(j-1).p(".")
-	case "eval":
-		return f.at(j-1).p(".") || !f.at(j+1).p("(") // not eval(...) itself, which dynamic reads
-	case "setTimeout", "setInterval":
-		a := f.at(j + 2)
-		return f.at(j+1).p("(") && (a.k == kStr || a.k == kTpl)
-	}
-	return false
-}
-
 // newAt reports whether the name at i is made an instance of: new C(.
 func newAt(f *file, i int) bool {
 	return f.at(i-1).id("new") && f.at(i+1).p("(")
@@ -862,30 +795,19 @@ func stmtEnd(t tok) bool {
 }
 
 // fieldUseSafe reports whether a use of a client - starting at start,
-// naming it at at, reaching path of it, ending at end - is one that keeps
-// its base: given once (this.field = param), a request method called
-// (get, post, ..., request), anything done to its default headers, a
-// request interceptor that leaves the address alone, or a string read
-// from what holds its base. Anything else - the client or its defaults
-// handed on, a member written, another method called - is not.
-func fieldUseSafe(f *file, start, at int, path []string, end int) bool {
+// reaching path of it, ending at end - is one that keeps
+// its base: given once (this.field = param), or a request method called
+// (get, post, ...). Anything else - an interceptor, its defaults, the
+// client handed on, a member written, another method called - is not:
+// none of the inputs measured needs more, and each was a way round.
+func fieldUseSafe(f *file, start int, path []string, end int) bool {
 	next := f.at(end)
-	written := next.k == kP && (assigns[next.v] || next.v == "++" || next.v == "--") || f.at(start-1).id("delete") ||
-		next.id("of") || next.id("in") || inPattern(f, start)
-	switch {
-	case len(path) == 0:
+	switch len(path) {
+	case 0:
 		return next.p("=") && f.at(end+1).k == kID && stmtEnd(f.at(end+2))
-	case len(path) >= 2 && path[0] == "defaults" && path[1] == "headers":
-		return true
-	case written:
-		return false
-	case len(path) == 1:
+	case 1:
 		_, verb := methods[path[0]]
-		return next.p("(") && (verb || path[0] == "request")
-	case len(path) == 3 && path[0] == "interceptors" && path[2] == "use" && next.p("("):
-		return interceptorKeeps(f, at+2)
-	case len(path) >= 2 && path[0] == "defaults" && baseKeys[path[1]]:
-		return len(path) == 2 && !next.p("(") || len(path) == 3 && next.p("(")
+		return verb && next.p("(") && !f.at(start-1).id("delete") && !inPattern(f, start)
 	}
 	return false
 }
@@ -963,12 +885,11 @@ func (r *resolver) instanceSafe(f *file, at int, info *classInfo, key fieldKey) 
 }
 
 // instanceUses reads what can be done to the instance new C(...) at at,
-// once: let go at once, a method called on it at once, or the one target
-// of an assignment - a name, or a member - whose every use calls a method
-// on it, is given another instance, or stores it as a member used the
-// same way. A name exported, or a global another script or the global
-// object names, a member of the global object, module.exports or
-// exports, a chained assignment, anything else, is not safe.
+// once. Only two forms are trusted, the ones the inputs measured need: the
+// one target of an assignment that is a name (nameReached), or a member
+// a framework installs on the prototype of what it hands a plugin
+// (installed). Anything else - a method called at once, let go, stored
+// anywhere else, a chained assignment - is not safe.
 func (r *resolver) instanceUses(f *file, at int) reached {
 	key := place{f, at}
 	if u, ok := r.made[key]; ok {
@@ -984,12 +905,6 @@ func (r *resolver) instanceUses(f *file, at int) reached {
 
 func (r *resolver) readInstance(f *file, at int) reached {
 	e := f.closing(at + 2)
-	if m := methodAt(f, e); m != "" {
-		return reached{true, calls(m)}
-	}
-	if prev := f.at(at - 1); stmtEnd(f.at(e+1)) && (at == 0 || prev.p(";") || prev.p("{") || prev.p("}")) {
-		return reached{true, nil} // made and let go: nothing can reach it
-	}
 	if !f.at(at-1).p("=") || !stmtEnd(f.at(e+1)) || f.at(at-2).k != kID {
 		return reached{}
 	}
@@ -1002,61 +917,32 @@ func (r *resolver) readInstance(f *file, at int) reached {
 		return reached{} // a = b.c = new C(...): every target is the instance
 	}
 	if start < k {
-		if !r.containerSafe(f, start) {
-			return reached{} // a container that is handed on, read whole, or global
+		if !r.installed(f, start, k) {
+			return reached{}
 		}
 		return r.memberReached(f.at(k).v)
 	}
 	return r.nameReached(f, k)
 }
 
-// containerSafe reports whether what an instance is stored in - the root
-// of x.a.b = new C(...) at start - is reached only by named members: a
-// name the scripts bind, not a classic script's global nor exported, whose
-// every use reads or writes a member by name; or this in a method of a
-// class that hands this on nowhere (classInfoOf). Anything else on the
-// container - destructured, read whole by Object.values or for-in, a
-// computed member, spread, handed on, another name for it - could reach
-// the instance by no name. A global the scripts do not bind, module and
-// exports are not seen whole.
-func (r *resolver) containerSafe(f *file, start int) bool {
-	root := f.at(start)
-	if root.id("this") {
-		c := f.top.classAt(start)
-		u := f.unitAt(start)
-		for u != nil && u.fn && !u.def.expr && f.at(u.def.at-1).p("=>") {
-			u = u.parent
-		}
-		if c == nil || u == nil || !u.fn {
-			return false
-		}
-		if k, ok := defKey(f, u.def.at); !ok || k.cls != c.lo {
-			return false // this of a function, not of the class's method
-		}
-		info := r.classInfoOf(f, c)
-		return info.ok && !info.unsafe[""]
-	}
-	o := f.unitAt(start).owner(root.v)
-	if o == nil || classicTop(o) || exports(o, root.v) || o.importers[root.v] {
+// installed reports whether the member path from start to k is
+// p.prototype.name, where p is a parameter of a named function no script
+// calls - a plugin's install(app), which only the framework calls, with
+// its own constructor: what is stored there is read as this.name by the
+// framework's instances, and memberReached reads every mention of name.
+// A container the scripts make or call a function with could be read
+// whole, through an accessor or a proxy, by no name.
+func (r *resolver) installed(f *file, start, k int) bool {
+	if k != start+4 || !f.at(start+1).p(".") || !f.at(start+2).id("prototype") || f.at(start).k != kID {
 		return false
 	}
-	key := binding{o, root.v}
-	if v, ok := r.containers[key]; ok {
-		return v
+	name := f.at(start).v
+	o := f.unitAt(start).owner(name)
+	if o == nil || !o.fn || !o.bindsParam(name) {
+		return false
 	}
-	if r.containers == nil {
-		r.containers = map[binding]bool{}
-	}
-	r.containers[key] = false
-	g := o.f
-	v := r.everyUse(o, root.v, func(j int) bool {
-		if j < o.def.lo && o.fn || definedHere(g, j, false) || g.at(j+1).p("=") && declarators[g.at(j-1).v] {
-			return true // where it is bound
-		}
-		return (g.at(j+1).p(".") || g.at(j+1).p("?.")) && g.at(j+2).k == kID && !inPattern(g, j)
-	})
-	r.containers[key] = v
-	return v
+	fn, _, ok := definedName(f, o.def.at)
+	return ok && r.callsOf(fn) == 0
 }
 
 // nameReached reads what can be done to an instance through the name at
@@ -1086,7 +972,10 @@ func (r *resolver) nameReached(f *file, k int) reached {
 		case declarators[g.at(j-1).v] && (g.at(j+1).p(";") || g.at(j+1).p(",")):
 			// let s; declared, given an instance later
 		case g.at(j-1).p("=") && g.at(j-2).k == kID && g.at(j-3).p(".") && stmtEnd(g.at(j+1)):
-			// x.$s = s: stored as a member as well
+			// p.prototype.$s = s: installed as well
+			if !r.installed(g, j-6, j-2) || g.at(j-7).p(".") || g.at(j-7).k == kP && assigns[g.at(j-7).v] {
+				return false
+			}
 			m := r.memberReached(g.at(j - 2).v)
 			if m.calls != nil {
 				for c := range m.calls.m {
@@ -1134,7 +1023,7 @@ func (r *resolver) memberReached(name string) reached {
 // it, or any other mention - read, written, destructured, a key, computed.
 func (r *resolver) propMention(g *file, j int, t tok) {
 	member := t.k == kID && (g.at(j-1).p(".") || g.at(j-1).p("?."))
-	computed := t.k == kStr && g.at(j-1).p("[") && g.at(j+1).p("]")
+	computed := t.k == kStr // x["name"], and the name handed as a string: defineProperty(x, "name")
 	// {svc} and {svc: x}, in an object or a pattern, name it as well
 	shorthand := t.k == kID && (g.at(j-1).p("{") || g.at(j-1).p(",")) && (g.at(j+1).p("}") || g.at(j+1).p(",") || g.at(j+1).p("=")) &&
 		int(g.encl[j]) >= 0 && g.ts[g.encl[j]].p("{")
@@ -1161,97 +1050,6 @@ func (r *resolver) propCall(name, method string) {
 		r.calledOn[name] = calls()
 	}
 	r.calledOn[name].m[method] = true
-}
-
-// clientSafe reports whether a client given to new C(...) as a name the
-// scripts bind keeps its base, read once for the name: every use of it is
-// given to new X(...) where X is a class that keeps it in the same way
-// (xKeeps), a request method called, its default headers, a request
-// interceptor that leaves the address alone, or a string read from it
-// (fieldUseSafe); exported, written by an importer, or a global another
-// script names, it is not. A parameter, or a global, the reader reads as
-// clientOf does.
-func (r *resolver) clientSafe(f *file, a span) bool {
-	if a.hi != a.lo+1 || f.at(a.lo).k != kID {
-		return true
-	}
-	name := f.at(a.lo).v
-	o := f.unitAt(a.lo).owner(name)
-	if o == nil || o.fn && o.bindsParam(name) {
-		return true // a global, or a parameter: clientOf has said what it is
-	}
-	key := binding{o, name}
-	if v, ok := r.safeClients[key]; ok {
-		return v
-	}
-	if r.safeClients == nil {
-		r.safeClients = map[binding]bool{}
-	}
-	r.safeClients[key] = true // read again while it is read: the uses being read decide
-	v := !exports(o, name) && !o.importers[name] && !classicTop(o)
-	g := o.f
-	v = v && r.everyUse(o, name, func(j int) bool {
-		if definedHere(g, j, false) || g.at(j+1).p("=") && declarators[g.at(j-1).v] {
-			return true
-		}
-		if p := int(g.encl[j]); p > 0 && g.ts[p].p("(") && g.at(p-2).id("new") && (g.at(j-1).p("(") || g.at(j-1).p(",")) && (g.at(j+1).p(")") || g.at(j+1).p(",")) {
-			return r.xKeeps(g, p, j) // new X(..., client, ...)
-		}
-		path, known, end := memberPathAt(g, j)
-		return known && len(path) > 0 && fieldUseSafe(g, j, j, path, end)
-	})
-	r.safeClients[key] = v
-	return v
-}
-
-// argStarts returns the index of each argument of the call opened at p,
-// by where it starts, up to a spread, read once for the call.
-func (r *resolver) argStarts(f *file, p int) map[int]int {
-	key := place{f, p}
-	if a, ok := r.args[key]; ok {
-		return a
-	}
-	out := map[int]int{}
-	for m, end := p+1, f.closing(p); m < end && !f.at(m).p("..."); m = exprEnd2(f, m, end) + 1 {
-		out[m] = len(out)
-	}
-	if r.args == nil {
-		r.args = map[place]map[int]int{}
-	}
-	r.args[key] = out
-	return out
-}
-
-// xKeeps reports whether new X(...) opened at p, given the client as the
-// argument at j, keeps it as it was: X is a class of the scripts whose
-// constructor gives that parameter whole to a field the class keeps safe,
-// or does not use it at all.
-func (r *resolver) xKeeps(f *file, p, j int) bool {
-	xf, xc := r.classNamed(f, p-1)
-	if xc == nil {
-		return false // a function, or a class the reader does not see
-	}
-	k, given := r.argStarts(f, p)[j]
-	if !given {
-		return false // past a spread
-	}
-	info := r.classInfoOf(xf, xc)
-	if info.ctor == nil || k >= len(info.ctor.def.params) {
-		return info.ok && !info.unsafe[""] // nothing given to a field
-	}
-	param := info.ctor.def.params[k]
-	field := ""
-	ok := r.everyUse(info.ctor, param, func(m int) bool {
-		switch {
-		case m < info.ctor.def.lo || definedHere(xf, m, false):
-		case xf.at(m-1).p("=") && xf.at(m-3).p(".") && xf.at(m-4).id("this") && stmtEnd(xf.at(m+1)) && field == "":
-			field = xf.at(m - 2).v
-		default:
-			return false
-		}
-		return true
-	})
-	return ok && info.safeFor(field)
 }
 
 // handedIn reports whether the argument at a is a parameter of a named
@@ -2182,6 +1980,12 @@ func (r *resolver) interceptorBase(f *file, i int) (string, []string) {
 	end := f.closing(j)
 	key := r.receiver(f.unitAt(i), recv, i)
 	for k := body; k < end; k++ {
+		if r.over() || f.ts[k].id("interceptors") && k > body {
+			// another interceptor inside: what this one sends is not read,
+			// and reading each nested one whole would cost the square of
+			// their depth
+			return key, nil
+		}
 		prop, at, ok := configWrite(f, k, param)
 		switch {
 		case ok && baseKeys[prop] && f.at(at).p("="):
@@ -2224,104 +2028,6 @@ func interceptorHandler(f *file, j int) (body, fn int, param string, ok bool) {
 		return 0, 0, "", false
 	}
 	return body, functionBody(f, body), param, true
-}
-
-// interceptorWrites reports whether interceptors... at i changes the
-// address of what a client sends: a request interceptor that sets a base,
-// the url or the method, as interceptorBase reads them, or one whose
-// function cannot be read. A response interceptor, and one that only adds
-// a header, change no address.
-func interceptorWrites(f *file, i int) bool {
-	names, j := memberPath(f, i)
-	if len(names) != 3 || names[2] != "use" || !f.at(j).p("(") {
-		return true
-	}
-	if names[1] == "response" {
-		return false
-	}
-	if names[1] != "request" {
-		return true
-	}
-	body, fn, param, ok := interceptorHandler(f, j)
-	if !ok {
-		return true
-	}
-	address := func(k string) bool { return baseKeys[k] || k == "url" || k == "method" }
-	for k, end := body, f.closing(j); k < end; k++ {
-		if prop, _, ok := configWrite(f, k, param); ok && address(prop) {
-			return true
-		}
-		if f.at(k).p("{") && objectOpen(f, k) && configObject(f, k, fn, param) && slices.ContainsFunc(objectKeys(f, k), address) {
-			return true
-		}
-	}
-	return false
-}
-
-// interceptorKeeps reports whether interceptors... at i leaves the address
-// of what the client sends alone, read as an allowlist: a response
-// interceptor; or a request interceptor written out whose config is only
-// read by name, has its headers read or written, or is returned whole.
-// The config handed to a function, spread, bound to another name, read by
-// a computed key, or any member but its headers written, is not.
-func interceptorKeeps(f *file, i int) bool {
-	names, j := memberPath(f, i)
-	if len(names) != 3 || names[2] != "use" || !f.at(j).p("(") || names[1] != "request" && names[1] != "response" {
-		return false
-	}
-	if names[1] == "response" {
-		return true
-	}
-	body, fn, param, ok := interceptorHandler(f, j)
-	if !ok {
-		return false // a function not written here: anything
-	}
-	for k, end := body, f.closing(j); k < end; k++ {
-		t := f.ts[k]
-		if !t.id(param) || f.at(k-1).p(".") || f.at(k-1).p("?.") || k < fn && k <= body+2 {
-			continue // another name, a member named so, or the parameter itself
-		}
-		if !configUseKept(f, k, fn) {
-			return false
-		}
-	}
-	return true
-}
-
-// configUseKept reports whether the config at k, in an interceptor whose
-// body starts at fn, is used as interceptorKeeps allows.
-func configUseKept(f *file, k, fn int) bool {
-	path, known, end := memberPathAt(f, k)
-	next, prev := f.at(end), f.at(k-1)
-	written := next.k == kP && (assigns[next.v] || next.v == "++" || next.v == "--") || next.id("of") || next.id("in") ||
-		f.at(k-1).id("delete") || inPattern(f, k)
-	switch {
-	case !known:
-		return false // c[k]
-	case len(path) > 0 && path[0] == "headers":
-		return true
-	case len(path) > 0:
-		return !written && (len(path) != 1 || !next.p("("))
-	}
-	// the config whole: only returned, as the body's value or its last
-	if !next.p(";") && !next.p("}") && !next.p(")") {
-		return false
-	}
-	e := int(f.encl[k])
-	switch {
-	case prev.id("return") || prev.p("=>"):
-		return true
-	case prev.p(","):
-		// return a, c - not f(a, c)
-		return e < 0 || e == fn-1 || f.ts[e].p("{") || f.ts[e].p("(") && !callOpen(f, e)
-	}
-	return false
-}
-
-// callOpen reports whether the parenthesis at e opens a call's arguments.
-func callOpen(f *file, e int) bool {
-	p := f.at(e - 1)
-	return p.k == kID && !notNames[p.v] || p.p(")") || p.p("]")
 }
 
 // configWrite reads a write to the interceptor's config at k: c.name = or

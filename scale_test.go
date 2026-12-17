@@ -146,10 +146,80 @@ var scaleInputs = map[string]func(n int) string{
 	},
 }
 
+// scaleModules are inputs written as modules already, read in that form
+// alone: the sixth review's, and the forms the allowlist trusts, grown.
+var scaleModules = map[string]func(n int) string{
+	"icpt-many": func(n int) string {
+		return "export{};" + scaleClient + "class S{constructor(h){this.h=h;" + seqN(n, func(i int) string {
+			return fmt.Sprintf("this.h.interceptors.request.use(c=>{c.headers.X%d=1;return c});", i)
+		}) + "}l(){return this.h.get('/i')}}new S(api).l();"
+	},
+	"icpt-named": func(n int) string {
+		return "export{};" + scaleClient + seqN(n, func(i int) string {
+			return fmt.Sprintf("api.interceptors.request.use(c=>{c.headers.X%d=1;return c});", i)
+		}) + "class S{constructor(h){this.h=h}l(){return this.h.get('/i')}}new S(api).l();"
+	},
+	"icpt-nested": func(n int) string {
+		return "export{};" + scaleClient + "class S{constructor(h){this.h=h;" + seqN(n, func(i int) string { return fmt.Sprintf("this.h.interceptors.request.use(c%d=>{c%d.headers.a=1;", i, i) }) +
+			seqN(n, func(i int) string { return fmt.Sprintf("return c%d});", n-1-i) }) + "}l(){return this.h.get('/i')}}new S(api).l();"
+	},
+	"icpt-named-nested": func(n int) string {
+		return "export{};" + scaleClient + seqN(n, func(i int) string { return fmt.Sprintf("api.interceptors.request.use(c%d=>{c%d.headers.a=1;", i, i) }) +
+			seqN(n, func(i int) string { return fmt.Sprintf("return c%d});", n-1-i) }) + "api.get('/i');"
+	},
+	"icpt-body": func(n int) string {
+		return "export{};" + scaleClient + "class S{constructor(h){this.h=h;this.h.interceptors.request.use(c=>{" + strings.Repeat("c.headers.a=c.url;", n) + "return c})}l(){return this.h.get('/i')}}new S(api).l();"
+	},
+	"hooked-fields": func(n int) string {
+		return "export{};class S{constructor(" + seqN(n, func(i int) string { return fmt.Sprintf("h%d,", i) }) + "){" +
+			seqN(n, func(i int) string {
+				return fmt.Sprintf("this.h%d=h%d;this.h%d.interceptors.response.use(r=>r);this.h%d.defaults.x=1;", i, i, i, i)
+			}) + "}l(){return this.h0.get('/i')}}"
+	},
+	"deep-writes": func(n int) string {
+		return "export{};class S{constructor(h){this.h=h;" + seqN(n, func(i int) string { return fmt.Sprintf("this.h.defaults.a%d.b[k]=1;", i) }) + "}l(){return this.h.get('/i')}}"
+	},
+	"containers": func(n int) string {
+		return "export{};" + scaleClient + "class S{constructor(h){this.h=h}l(){return this.h.get('/i')}}" + seqN(n, func(i int) string { return fmt.Sprintf("const b%d={};b%d.s%d=new S(api);b%d.s%d.l();", i, i, i, i, i) })
+	},
+	"this-containers": func(n int) string {
+		return "export{};" + scaleClient + "class S{constructor(h){this.h=h}l(){return this.h.get('/i')}}" + seqN(n, func(i int) string {
+			return fmt.Sprintf("class H%d{constructor(){this.s%d=new S(api)}r(){this.s%d.l()}}new H%d().r();", i, i, i, i)
+		})
+	},
+	"many-ifaces": func(n int) string {
+		return "export{};" + scaleClient + seqN(n, func(i int) string {
+			return fmt.Sprintf("class S%d{constructor(h){this.h=h;this.h.interceptors.response.use(r=>r)}l(){return this.h.get('/i%d')}}new S%d(api).l();", i, i, i)
+		})
+	},
+	"class-nested-fns": func(n int) string {
+		return "export{};" + scaleClient + "class S{constructor(h){this.h=h}l(){" + strings.Repeat("function f(){", n) + strings.Repeat("this.z=1;", n) + strings.Repeat("}", n) + "return this.h.get('/i')}}new S(api).l();"
+	},
+	"nested-holders": func(n int) string {
+		return "export{};" + scaleClient + "class S{constructor(h){this.h=h}l(){return this.h.get('/i')}}" + seqN(n, func(i int) string { return fmt.Sprintf("class H%d{m(){", i) }) +
+			"this.s=new S(api);this.s.l();" + strings.Repeat("}}", n)
+	},
+	"installed-many": func(n int) string {
+		return "export{};class S{constructor(h){this.h=h}l(){return this.h.get('/i')}}const p={install(e,{http:a}){" +
+			seqN(n, func(i int) string { return fmt.Sprintf("e.prototype.$s%d=new S(a);", i) }) + "}};function f(){" + seqN(n, func(i int) string { return fmt.Sprintf("this.$s%d.l();", i) }) + "}"
+	},
+	"installed-names": func(n int) string {
+		return "export{};class S{constructor(h){this.h=h}l(){return this.h.get('/i')}}" + seqN(n, func(i int) string { return fmt.Sprintf("let s%d;", i) }) +
+			"const p={install(e,{http:a}){" + seqN(n, func(i int) string { return fmt.Sprintf("s%d=new S(a),e.prototype.$s%d=s%d;", i, i, i) }) + "}};function f(){" +
+			seqN(n, func(i int) string { return fmt.Sprintf("s%d.l();this.$s%d.l();", i, i) }) + "}"
+	},
+	"installed-classes": func(n int) string {
+		return "export{};" + seqN(n, func(i int) string {
+			return fmt.Sprintf("class S%d{constructor(h){this.h=h}l(){return this.h.get('/i%d')}}const p%d={install(e,{http:a}){e.prototype.$s%d=new S%d(a)}};", i, i, i, i, i)
+		}) + "function f(){" + seqN(n, func(i int) string { return fmt.Sprintf("this.$s%d.l();", i) }) + "}"
+	},
+}
+
 // TestResolve_Scales holds every input of scaleInputs to growing as its
 // size does, on any machine: eight times the input may take at most 24
 // times as long - eight is linear, sixty-four quadratic - and with a
-// deadline of 100 ms the larger returns within twice that. Each size is
+// deadline of 100 ms an input of up to a megabyte returns within twice
+// that, the least of three runs. Each size is
 // timed as the least of three runs, each after a collection, the first
 // size after a warm-up, and n is grown until that least time is 50 ms, so
 // that a coarse clock, a collection or a busy runner does not decide.
@@ -175,25 +245,46 @@ func TestResolve_Scales(t *testing.T) {
 		}
 		return best
 	}
+	type input struct {
+		name string
+		g    func(int) string
+		form string
+	}
+	var inputs []input
 	for name, g := range scaleInputs {
-		for _, form := range []string{"", "export{};"} {
-			t.Run(fmt.Sprintf("%s %q", name, form), func(t *testing.T) {
-				n := 250
-				t1 := least(form+g(n), true)
-				for t1 < 50*time.Millisecond && n < 16000 {
-					n *= 2
-					t1 = least(form+g(n), true)
-				}
-				large := form + g(8*n)
-				t8 := least(large, false) // the runs at n warmed the same paths
-				t.Logf("n=%d %v, 8n %v: %.1f times", n, t1, t8, float64(t8)/float64(t1))
-				if t8 > 24*t1 {
-					t.Errorf("%v at n=%d, %v at 8n: %.1f times as long", t1, n, t8, float64(t8)/float64(t1))
-				}
-				if d := run(large, 100*time.Millisecond); d > 200*time.Millisecond {
-					t.Errorf("returned %v after a deadline of 100ms", d)
-				}
-			})
-		}
+		inputs = append(inputs, input{name, g, ""}, input{name, g, "export{};"})
+	}
+	for name, g := range scaleModules {
+		inputs = append(inputs, input{name, g, ""})
+	}
+	for _, in := range inputs {
+		t.Run(fmt.Sprintf("%s %q", in.name, in.form), func(t *testing.T) {
+			n := 250
+			t1 := least(in.form+in.g(n), true)
+			for t1 < 50*time.Millisecond && n < 16000 {
+				n *= 2
+				t1 = least(in.form+in.g(n), true)
+			}
+			large := in.form + in.g(8*n)
+			t8 := least(large, false) // the runs at n warmed the same paths
+			t.Logf("n=%d %v, 8n %v: %.1f times", n, t1, t8, float64(t8)/float64(t1))
+			if t8 > 24*t1 {
+				t.Errorf("%v at n=%d, %v at 8n: %.1f times as long", t1, n, t8, float64(t8)/float64(t1))
+			}
+			// the deadline on an input of a megabyte at most: on more, what
+			// is measured is the collector freeing what was read
+			m := 8 * n
+			for m > n && len(in.form+in.g(m)) > 1<<20 {
+				m /= 2
+			}
+			src := in.form + in.g(m)
+			d := time.Duration(1 << 62)
+			for range 3 {
+				d = min(d, run(src, 100*time.Millisecond))
+			}
+			if d > 200*time.Millisecond {
+				t.Errorf("returned %v after a deadline of 100ms, at n=%d", d, m)
+			}
+		})
 	}
 }

@@ -19,6 +19,9 @@ func modulesOf(f *file) []*unit {
 	var out []*unit
 	ts := f.ts
 	for i := 1; i+3 < len(ts); i++ {
+		if f.gone(i) {
+			return out
+		}
 		t := ts[i]
 		switch {
 		case (t.k == kNum || t.k == kStr || t.k == kID) && ts[i+1].p(":") && (ts[i-1].p("{") || ts[i-1].p(",")):
@@ -385,6 +388,7 @@ type class struct {
 	fields  map[string]span
 	written map[string]bool // every name this.X, or an alias of this, writes: a field written twice is in written, not fields
 	opaque  bool            // Object.assign(this, x) of anything but a parameter: any field may be anything
+	hooked  map[string]bool // fields given an interceptor: what their requests are sent to is not read
 	assigns []int           // Object.assign(this, p) of a parameter p: where p is, so that an instance's argument can override fields
 	name    string
 	super   string
@@ -395,6 +399,9 @@ type class struct {
 func classesOf(f *file) []class {
 	var out []class
 	for i := range f.ts {
+		if f.gone(i) {
+			return nil
+		}
 		if !f.ts[i].p("{") || !classBody(f, i) {
 			continue
 		}
@@ -411,25 +418,29 @@ func classesOf(f *file) []class {
 // stays linear in tokens.
 func fieldsOf(f *file, classes []class) {
 	counts := make([]map[string]int, len(classes))
+	hooked := make([]map[string]bool, len(classes))
 	given := make([]map[string]span, len(classes))
 	opaque := make([]bool, len(classes))
 	assigns := make([][]int, len(classes))
 	var stack []int
 	next := 0
 	for i := range f.ts {
+		if f.gone(i) {
+			break
+		}
 		for len(stack) > 0 && classes[stack[len(stack)-1]].hi <= i {
 			stack = stack[:len(stack)-1]
 		}
 		for next < len(classes) && classes[next].lo <= i {
 			stack = append(stack, next)
-			counts[next], given[next] = map[string]int{}, map[string]span{}
+			counts[next], given[next], hooked[next] = map[string]int{}, map[string]span{}, map[string]bool{}
 			next++
 		}
 		if len(stack) == 0 {
 			continue
 		}
 		c := stack[len(stack)-1]
-		fieldAt(f, i, classes[c].lo, classes[c].hi, counts[c], given[c])
+		fieldAt(f, i, classes[c].lo, classes[c].hi, counts[c], given[c], hooked[c])
 		if f.at(i).id("Object") && f.at(i+1).p(".") && f.at(i+2).id("assign") && f.at(i+3).p("(") && f.at(i+4).id("this") && f.at(i+5).p(",") {
 			// Object.assign(this, x): a name, which a constructor's
 			// parameter may be, overrides what an instance's argument says;
@@ -443,6 +454,7 @@ func fieldsOf(f *file, classes []class) {
 	}
 	for k := range classes {
 		classes[k].fields, classes[k].written, classes[k].opaque, classes[k].assigns = map[string]span{}, map[string]bool{}, opaque[k], assigns[k]
+		classes[k].hooked = hooked[k]
 		for name, n := range counts[k] {
 			classes[k].written[name] = true
 			if s, ok := given[k][name]; n == 1 && ok && !opaque[k] {
@@ -454,7 +466,7 @@ func fieldsOf(f *file, classes []class) {
 
 // fieldAt counts the effect of the token at i on a field of the class
 // whose body is lo..hi: a field declaration, or a write to this.name.
-func fieldAt(f *file, i, lo, hi int, count map[string]int, given map[string]span) {
+func fieldAt(f *file, i, lo, hi int, count map[string]int, given map[string]span, hooked map[string]bool) {
 	t := f.ts[i]
 	if t.k == kID && int(f.encl[i]) == lo-1 {
 		prev := f.at(i - 1)
@@ -477,6 +489,9 @@ func fieldAt(f *file, i, lo, hi int, count map[string]int, given map[string]span
 			// this.http.defaults.baseURL = x, this.http.interceptors...: the
 			// field's object is changed, which is a write of its own
 			count[f.at(i+2).v] += 2
+			if f.at(i + 4).id("interceptors") {
+				hooked[f.at(i+2).v] = true
+			}
 		}
 		if next.k == kP && (assigns[next.v] || next.v == "++" || next.v == "--") {
 			name := f.at(i + 2).v
@@ -489,13 +504,12 @@ func fieldAt(f *file, i, lo, hi int, count map[string]int, given map[string]span
 }
 
 // deepWrite reports whether a member reached at j - this.X at j-2 - is
-// reached further and changed there: X.Y = v, X.Y.Z = v, X[k] = v, or a
-// request interceptor that changes the address (interceptorWrites). Read
-// further or called - new URL(X.defaults.baseURL), X.get(...),
-// X.interceptors.response.use(...) - it changes nothing.
+// reached further and changed there: X.Y = v, X.Y.Z = v, X[k] = v, or
+// given an interceptor of any kind. Read further or called - new
+// URL(X.defaults.baseURL), X.get(...) - it changes nothing.
 func deepWrite(f *file, j int) bool {
 	if (f.at(j).p(".") || f.at(j).p("?.")) && f.at(j+1).id("interceptors") {
-		return interceptorWrites(f, j+1)
+		return true // an interceptor can change anything a request sends
 	}
 	k := j
 	for {

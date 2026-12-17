@@ -164,6 +164,7 @@ func readAll(ctx context.Context, scripts []Script, resolve func(from, spec stri
 func read(ctx context.Context, s Script, resolve func(from, spec string) string) *file {
 	done := func() bool { return ctx.Err() != nil }
 	f := newFile(s.URL, lexUntil(s.Source, MaxTokens, done))
+	f.late = done
 	if done() {
 		return nil // a partly read file is dropped entirely
 	}
@@ -172,6 +173,9 @@ func read(ctx context.Context, s Script, resolve func(from, spec string) string)
 		return nil
 	}
 	f.cls = classesOf(f)
+	if done() {
+		return nil
+	}
 	for k, u := range f.scopes {
 		if k&255 == 255 && done() {
 			return nil
@@ -190,7 +194,10 @@ func read(ctx context.Context, s Script, resolve func(from, spec string) string)
 		return nil
 	}
 	writes(f)
-	for _, u := range f.scopes {
+	for k, u := range f.scopes {
+		if k&255 == 255 && done() {
+			return nil
+		}
 		u.settleNames()
 		u.settle()
 	}

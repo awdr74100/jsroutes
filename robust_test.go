@@ -450,3 +450,31 @@ func TestResolver_NestingBound(t *testing.T) {
 		t.Errorf("at the bound: %q", v)
 	}
 }
+
+// TestRead_PassesStopLate holds each pass that reads a file whole to the
+// deadline: once it has passed, a pass stops within a few thousand tokens,
+// so that a script of megabytes is let go in time, not read to its end.
+func TestRead_PassesStopLate(t *testing.T) {
+	src := strings.Repeat("class C{m(){function g(){let x=1}}}{let y;}", 2000)
+	f := newFile("a.js", lex(src, MaxTokens))
+	asked := 0
+	f.late = func() bool { asked++; return true }
+	if mods := modulesOf(f); len(mods) != 0 {
+		t.Errorf("modulesOf read on: %d modules", len(mods))
+	}
+	scopesOf(f, nil)
+	if len(f.scopes) > 4096 {
+		t.Errorf("scopesOf read on: %d scopes", len(f.scopes))
+	}
+	if cls := classesOf(f); cls != nil {
+		t.Errorf("classesOf read on: %d classes", len(cls))
+	}
+	if asked < 4 {
+		t.Errorf("the deadline was asked %d times", asked)
+	}
+	f.late = nil
+	scopesOf(f, nil)
+	if len(f.scopes) < 6000 {
+		t.Errorf("with no deadline, %d scopes", len(f.scopes))
+	}
+}

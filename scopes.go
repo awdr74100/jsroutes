@@ -13,14 +13,18 @@ import "sort"
 // scopesOf builds a file's scopes: the script's top scope, the modules a
 // bundle carries, and every function and catch clause. It assigns each
 // token to its innermost scope once.
-func scopesOf(f *file, mods []*unit) {
-	top := &unit{f: f, key: f.key, lo: 0, hi: len(f.ts)}
+// bodiesOf returns the file's top and the scope of each function and
+// module body in it.
+func bodiesOf(f *file, mods []*unit) []*unit {
 	byBody := map[int]*unit{}
 	for _, m := range mods {
 		byBody[m.lo] = m
 	}
-	scopes := []*unit{top}
+	scopes := []*unit{{f: f, key: f.key, lo: 0, hi: len(f.ts)}}
 	for i := range len(f.ts) {
+		if f.gone(i) {
+			break
+		}
 		d, ok := scopeAt(f, i)
 		if !ok {
 			continue
@@ -31,6 +35,12 @@ func scopesOf(f *file, mods []*unit) {
 		}
 		scopes = append(scopes, &unit{f: f, key: f.key, lo: d.lo, hi: d.hi, params: d.bound(), fn: true, def: d})
 	}
+	return scopes
+}
+
+func scopesOf(f *file, mods []*unit) {
+	scopes := bodiesOf(f, mods)
+	top := scopes[0]
 	scopes = append(scopes, blocksOf(f, scopes)...)
 	sort.SliceStable(scopes, func(a, b int) bool {
 		if scopes[a].lo != scopes[b].lo {
@@ -208,6 +218,9 @@ func blocksOf(f *file, bodies []*unit) []*unit {
 	var out []*unit
 	seen := map[int32]bool{}
 	for i, t := range f.ts {
+		if f.gone(i) {
+			break
+		}
 		if t.k != kID || !blockDeclaration(f, i) {
 			continue
 		}
