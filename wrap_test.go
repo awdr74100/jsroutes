@@ -134,3 +134,45 @@ func TestResolve_WhatAFilledRequestSends(t *testing.T) {
 		})
 	}
 }
+
+// TestResolve_PrefixedURL leaves out an object's url handed to a function
+// that puts a base in front of it before it sends it - on the object, on
+// a copy, in a function nested in it - rather than print the url without
+// the base; and keeps it where the function sends the url as it was given
+// or only adds to its end.
+func TestResolve_PrefixedURL(t *testing.T) {
+	for _, c := range []struct {
+		name, src string
+		want      []string
+	}{
+		{"written on the object", `const K="/api/v3";function Y(e){const t=new XMLHttpRequest;e.url=K+e.url;t.open(e.method,e.url);t.send()} Y({url:"/series/import",method:"POST"})`, nil},
+		{"written on a copy", `const K="/api/v3";function Y(e){const a={...e};a.url=K+a.url;return fetch(a.url,{method:a.method})} Y({url:"/series/import",method:"POST"})`, nil},
+		{"written by a nested function", `const K="/api/v3";function Y(e){const a={...e};(function(x){x.url=K+x.url})(a);return $.ajax(a)} Y({url:"/series/import",method:"POST"})`, nil},
+		{"a base read at run time", "const K=window.R.apiRoot;function Y(e){const a={...e};(function(x){x.url=K+x.url})(a);return $.ajax({xhr:1,...a})} Y({url:`/series/${id}`,method:\"PUT\"})", nil},
+		{"written as a template", "const K=\"/api/v3\";function Y(e){e.url=`${K}${e.url}`;return fetch(e.url,{method:e.method})} Y({url:\"/series/import\",method:\"POST\"})", nil},
+		{"text in front, in a template", "function Y(e){e.url=`/api/v3${e.url}`;return fetch(e.url,{method:e.method})} Y({url:\"/series/import\",method:\"POST\"})", nil},
+		{"a path written", `const K="/api/v3";function Y(o){o.path=K+o.path;return fetch(o.path,{method:o.method})} Y({path:"/series/import",method:"PUT"})`, nil},
+		{"a path written on a copy", `const K="/api/v3";function Y(o){const a={...o};a.path=K+a.path;return fetch(a.path,{method:a.method})} Y({path:"/series/import",method:"PUT"})`, nil},
+		{"a copy read with a base in front", `const K="/api/v3";function Y(e){const a={...e};return fetch(K+a.url,{method:a.method})} Y({url:"/series/import",method:"POST"})`, nil},
+		// near misses: the url is sent as it was given, or only added to
+		{"a copy sent as it was", `function Y(e){const a={...e};return fetch(a.url,{method:a.method})} Y({url:"/series/import",method:"POST"})`, []string{"POST /series/import"}},
+		{"a copy added to", `function Y(e){const a={...e};return fetch(a.url+"?v=1",{method:a.method})} Y({url:"/series/import",method:"POST"})`, []string{"POST /series/import"}},
+		{"appended", `function Y(e){e.url=e.url+"?v=1";return fetch(e.url,{method:e.method})} Y({url:"/series/import",method:"POST"})`, []string{"POST /series/import"}},
+		{"appended with +=", `function Y(e){e.url+="?v=1";return fetch(e.url,{method:e.method})} Y({url:"/series/import",method:"POST"})`, []string{"POST /series/import"}},
+		{"appended in a template", "function Y(e){e.url=`${e.url}?v=1`;return fetch(e.url,{method:e.method})} Y({url:\"/series/import\",method:\"POST\"})", []string{"POST /series/import"}},
+		{"another member written", `const K="/api/v3";function Y(o){o.path=K+o.path;return fetch(o.url,{method:o.method})} Y({url:"/series/import",method:"POST"})`, []string{"POST /series/import"}},
+		{"another object written", `const K="/api/v3";function Y(e){const b={url:"/x"};b.url=K+b.url;return fetch(e.url,{method:e.method})} Y({url:"/series/import",method:"POST"})`, []string{"POST /series/import"}},
+		{"a copy of something else read with a base", `const K="/api/v3",d={url:"/d"};function Y(e){const a={...d};fetch(K+a.url);return $.ajax(e)} Y({url:"/series/import",method:"POST"})`, []string{"POST /series/import"}},
+		{"a nested function's own parameter written", `const K="/api/v3";function Y(e){(function(e){e.url=K+e.url})(o);return fetch(e.url,{method:e.method})} Y({url:"/series/import",method:"POST"})`, []string{"POST /series/import"}},
+		{"a member of another object written", `const K="/api/v3",o={e:{}};function Y(e){o.e.url=K+e.url;return fetch(e.url,{method:e.method})} Y({url:"/series/import",method:"POST"})`, []string{"POST /series/import"}},
+		{"another function puts a base in front", `const K="/api/v3";function Z(o){o.url=K+o.url;return fetch(o.url)} function Y(e){const a={...e};return fetch(a.url,{method:a.method})} Y({url:"/series/import",method:"POST"})`, []string{"POST /series/import"}},
+		{"a function the scripts do not define", `foo({url:"/series/import",method:"POST"})`, []string{"POST /series/import"}},
+		{"the parameter read with its base", `const K="/api/v3";function Y(e){return fetch(K+e.url,{method:e.method})} Y({url:"/series/import",method:"POST"})`, []string{"POST /api/v3/series/import"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got, _ := run(t, "a.js: "+c.src); !slices.Equal(got, c.want) {
+				t.Errorf("got %q, want %q", got, c.want)
+			}
+		})
+	}
+}

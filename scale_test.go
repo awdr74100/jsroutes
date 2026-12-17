@@ -37,6 +37,17 @@ var scaleInputs = map[string]func(n int) string{
 			return fmt.Sprintf("fetch(window.B+'/x%d/'+id);fetch(`${cfg.u}/y%d/${id}`);a.get('/z%d');k.get('/z%d');a.post(window.C+'/w%d');", i, i, i, i, i)
 		})
 	},
+	"prefixed-urls": func(n int) string {
+		// one function that puts a base in front of an object's url - on
+		// the object, on a copy, in a nested function - with a body as long
+		// as the input and called as often: its body is read once per key,
+		// not once per call
+		body := seqN(n, func(j int) string { return fmt.Sprintf("x%d=e.url+%d;", j, j) })
+		return "function Y(e){" + body + "const a={...e};a.url=K+a.url;(function(x){x.path=K+x.path})(a);return fetch(K+a.url,{method:a.method})}" +
+			seqN(n, func(j int) string {
+				return fmt.Sprintf("Y({url:'/u%d',method:'POST'});Y({path:`/p%d`,method:'PUT'});", j, j)
+			})
+	},
 	"partial-ends": func(n int) string {
 		// routes of many segments, and partial routes the end of each
 		segs := seqN(40, func(j int) string { return fmt.Sprintf("/s%d", j) })

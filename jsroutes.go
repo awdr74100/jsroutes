@@ -591,7 +591,14 @@ func (sc *scan) at(f *file, i int) int {
 		return next
 	}
 
-	if sink && f.at(i-1).p(":") && r.toFunction(r.fns, f, int(f.encl[i])) {
+	switch r.handedTo(f, i, sink) {
+	case handedPrefixer:
+		// {url, method} passed to a function that puts something in front
+		// of an object's url before it sends it: whatever this object
+		// says, the address sent is not it
+		countLiterals(nodes, sc.standalone)
+		return i + 1
+	case handedWrapper:
 		// {url, method} passed to a function defined in the scripts: that
 		// function's own request is read, with its base
 		sink, method = false, ""
@@ -2177,6 +2184,183 @@ func (r *resolver) toFunction(fns map[fnKey]*fn, f *file, open int) bool {
 	}
 	g := r.calledAt(fns, f, call+1)
 	return g != nil && g.readsURL()
+}
+
+// What a request object is handed to, as handedTo reads it.
+const (
+	toNothing      = iota
+	handedPrefixer // a function that puts a base in front of its url
+	handedWrapper  // a function that builds its own address from it
+)
+
+// handedTo reads what the value at i, a request object's member, is
+// handed to.
+func (r *resolver) handedTo(f *file, i int, sink bool) int {
+	switch {
+	case !sink || !f.at(i-1).p(":"):
+		return toNothing
+	case r.toPrefixer(r.fns, f, i):
+		return handedPrefixer
+	case r.toFunction(r.fns, f, int(f.encl[i])):
+		return handedWrapper
+	}
+	return toNothing
+}
+
+// toPrefixer reports whether the value at i, under the key url or path
+// of an object literal, is handed to a function defined in the scripts
+// that writes something in front of an object's member of that key:
+// o.url = base + o.url. The function's own reading does not follow every
+// such write, and the object read as a request would lose the base.
+func (r *resolver) toPrefixer(fns map[fnKey]*fn, f *file, i int) bool {
+	key := f.at(i - 2)
+	if !key.id("url") && !key.id("path") {
+		return false
+	}
+	open := int(f.encl[i])
+	if open < 0 || !f.ts[open].p("{") {
+		return false
+	}
+	call := int(f.encl[open])
+	if call < 0 || !f.ts[call].p("(") {
+		return false
+	}
+	g := r.calledAt(fns, f, call+1)
+	return g != nil && r.prefixes(g, key.v).any
+}
+
+// prefixed is where a function puts something in front of an object's
+// member before it is sent.
+type prefixed struct {
+	any    bool     // on any object, in its body or a function nested in it
+	params []string // on its own parameters: p.url = base + p.url
+}
+
+// prefixIndex is where a file puts something in front of an object's url
+// or path, read in one pass: the positions, in order, and the parameters
+// of each function written so.
+type prefixIndex struct {
+	at     map[string][]int              // by key
+	params map[*unit]map[string][]string // by function, then key
+}
+
+// prefixes reads where g's body, functions nested in it included, puts
+// something in front of an object's member key:
+//
+//   - o.key = base + o.key, or a template with something before ${o.key};
+//   - base + c.key, where c is a copy of a parameter (c = {...p}): the
+//     function's own reading follows the parameter, not its copy.
+//
+// Appending (o.url += q, o.url = o.url + q) keeps the base. The file is
+// read once, whatever the number of functions and how deep they nest.
+func (r *resolver) prefixes(g *fn, key string) prefixed {
+	idx := r.prefixIndexOf(g.u.f)
+	at := idx.at[key]
+	k, _ := slices.BinarySearch(at, g.u.lo)
+	var v prefixed
+	v.any = k < len(at) && at[k] < g.u.hi
+	for _, p := range idx.params[g.u][key] {
+		if slices.Contains(g.params, p) {
+			v.params = append(v.params, p)
+		}
+	}
+	return v
+}
+
+func (r *resolver) prefixIndexOf(f *file) *prefixIndex {
+	if idx, ok := r.prefixIdx[f]; ok {
+		return idx
+	}
+	idx := &prefixIndex{at: map[string][]int{}, params: map[*unit]map[string][]string{}}
+	if r.prefixIdx == nil {
+		r.prefixIdx = map[*file]*prefixIndex{}
+	}
+	r.prefixIdx[f] = idx
+	copies := map[boundName]bool{}
+	for j := 1; j+5 < len(f.ts); j++ {
+		if r.over() {
+			// not read to the end: what is left may put a base in front of
+			// any url, so every function is taken to
+			for _, key := range [...]string{"url", "path"} {
+				idx.at[key] = append(idx.at[key], j)
+			}
+			break
+		}
+		if t := f.ts[j]; t.k == kID && !f.ts[j-1].p(".") {
+			idx.read(f, j, copies)
+		}
+	}
+	return idx
+}
+
+// read reads the name at j: a copy of a parameter made (c = {...p}), an
+// object's url or path written with something in front (o.url = base +
+// o.url), or a copy's read after something (base + c.url).
+func (idx *prefixIndex) read(f *file, j int, copies map[boundName]bool) {
+	name, key := f.ts[j].v, f.ts[j+2].v
+	switch {
+	case f.ts[j+1].p("=") && f.ts[j+2].p("{") && f.ts[j+3].p("...") && f.ts[j+4].k == kID && f.ts[j+5].p("}"):
+		if u := f.unitAt(j); paramOwner(u, f.ts[j+4].v) != nil {
+			copies[boundName{u.owner(name), name}] = true
+		}
+	case !f.ts[j+1].p(".") || !f.ts[j+2].id("url") && !f.ts[j+2].id("path"):
+	case f.ts[j+3].p("="):
+		if prefixedRead(f, j+4, exprEnd2(f, j+4, len(f.ts)), name, key) {
+			idx.at[key] = append(idx.at[key], j)
+			idx.param(paramOwner(f.unitAt(j), name), name, key)
+		}
+	case f.ts[j-1].p("+") && copies[boundName{f.unitAt(j).owner(name), name}]:
+		idx.at[key] = append(idx.at[key], j)
+	}
+}
+
+// param records that function o puts something in front of its
+// parameter's member key.
+func (idx *prefixIndex) param(o *unit, name, key string) {
+	if o == nil {
+		return
+	}
+	m := idx.params[o]
+	if m == nil {
+		m = map[string][]string{}
+		idx.params[o] = m
+	}
+	if !slices.Contains(m[key], name) {
+		m[key] = append(m[key], name)
+	}
+}
+
+// paramOwner returns the function whose parameter the name used in u is,
+// or nil where it is none.
+func paramOwner(u *unit, name string) *unit {
+	if o := u.owner(name); o != nil && o.fn && slices.Contains(o.params, name) {
+		return o
+	}
+	return nil
+}
+
+// prefixedRead reports whether the expression at lo..hi reads obj.key
+// after something put in front of it: base + obj.key, or a template with
+// text or another value before ${obj.key}.
+func prefixedRead(f *file, lo, hi int, obj, key string) bool {
+	read := obj + "." + key
+	for k := lo; k < hi; k++ {
+		t := f.ts[k]
+		if t.k == kTpl {
+			before := false
+			for _, p := range t.parts() {
+				if p.expr && strings.TrimSpace(p.s) == read && before {
+					return true
+				}
+				before = before || p.expr || p.s != ""
+			}
+			continue
+		}
+		if k > lo && t.id(obj) && !f.at(k-1).p(".") && f.at(k+1).p(".") && f.at(k+2).id(key) {
+			return true
+		}
+	}
+	return false
 }
 
 // readsURL reports whether the function reads the url or path of an

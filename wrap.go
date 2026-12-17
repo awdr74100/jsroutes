@@ -1733,6 +1733,15 @@ func (r *resolver) fill(fns map[fnKey]*fn, g *fn, in given, emit func(*file, int
 		return // total calls followed are capped by script size
 	}
 	env, method := g.env(in)
+	for _, key := range [...]string{"url", "path"} {
+		// the body puts a base in front of a parameter's url before it
+		// sends it, as it reassigns a parameter: the call does not fix it
+		for _, p := range r.prefixes(g, key).params {
+			if _, given := env[p+"."+key]; given {
+				env[p+"."+key] = []string{unknownParam}
+			}
+		}
+	}
 	// a parameter not passed takes its default, if any, evaluated in the
 	// function's enclosing scope before the body is read
 	for _, p := range g.defaultOrder() {
