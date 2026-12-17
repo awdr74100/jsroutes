@@ -12,7 +12,13 @@ import (
 // how many values an expression has and how long a concatenation is, so
 // each is capped to keep the running time bounded.
 const (
-	maxDepth   = 24 // steps through names, fields, imports and scopes; cycles are caught separately
+	maxDepth = 24 // steps through names, fields, imports and scopes; cycles are caught separately
+	// maxNesting bounds how many evaluations are under way one inside
+	// another, whatever path led there. Each path has its own bound, but
+	// a path that restarts its count - a call's argument, a fill, a field -
+	// could nest without end, and a stack that outgrows its limit kills
+	// the process: past this, a value is unknown.
+	maxNesting = 1000
 	maxAlts    = 4  // values one expression may have
 	maxChain   = 64 // operands of one concatenation
 	maxCondLen = 24 // tokens of a condition whose two branches are both taken
@@ -77,6 +83,7 @@ type node struct {
 // resolver indexes every unit of the scripts by key and caches the value
 // of each name, so a name used a thousand times is evaluated once.
 type resolver struct {
+	reading        map[*unit]bool         // functions whose returned value is being read: a call to one again is unknown
 	fed            map[*file]map[int]bool // call arguments that filled a function's routes, by file and start
 	sends          map[classKey]bool      // whether a class's code sends a request, read once
 	ctx            context.Context
@@ -85,7 +92,10 @@ type resolver struct {
 	memo           map[memoKey][]string
 	busy           map[memoKey]bool
 	steps          int
-	done           bool                                 // ctx was found done
+	done           bool // ctx was found done
+	nest           int  // evaluations under way, one inside another
+	files          []*file
+	mentions       map[string]int                       // how often each name is written, across the files
 	fills          int                                  // functions filled in for the call being followed
 	filled         map[fillKey]int                      // how many calls deep each function was read with its arguments
 	fillsLeft      int                                  // calls still to follow, in total
@@ -96,6 +106,20 @@ type resolver struct {
 	instances      map[span]*instance                   // instances made by new C(...), by where they are made
 	scanning       bool                                 // the functions are read and filled: the scan reads the rest
 	news           map[*file]map[int][]int              // where each file makes instances of its classes: see newCalls
+	agreed         map[fieldKey]bool                    // the client each injected field holds: see agreedClient
+	uses           map[*file]map[binding][]int32        // where each name is used, by file: see usesOf
+	handing        map[binding]bool                     // what handedIn found for each parameter, false while it is read
+	risky          map[binding][]int32                  // uses that could change options' base: see riskyUses
+	globals        map[string]bool                      // names some script uses unbound: see globalUse
+	props          map[string]bool                      // member names mentioned other than to call a method: see memberReached
+	calledOn       map[string]*callSet                  // methods called on a member of each name
+	classes        map[classKey]*classInfo              // what the allowlist reads of each class: see classInfoOf
+	names          map[binding]reached                  // what can be done to an instance through each name: see nameReached
+	made           map[place]reached                    // what can be done to each instance made: see instanceUses
+	dyn            map[*file]bool                       // files with with or a direct eval: see dynamic
+	newInsts       map[place]*instance                  // each new C(...) agreeOn reads: see madeInstance
+	framework      map[boundParam]bool                  // parameters read as the framework's own client: see frameworkClient
+	paths          map[string]bool                      // member paths the scripts assign to: see memberWritten
 	changedNames   map[*file]map[boundName]bool         // names whose object something changes from outside: see changed
 	replaced       map[*file]map[methodKey]bool         // methods a file replaces: C.prototype.m = ..., this.m = ... in C
 	es5            map[*file]map[string]map[string]span // the fields of each constructor function, by file
@@ -561,11 +585,12 @@ func (r *resolver) exported(mod, name string, rest []string, depth int) []string
 // a variable it was not given; or c ? A : B, with both branches taken.
 func (r *resolver) expression(u *unit, f *file, s, e, at, depth int) []string {
 	ts := f.ts
-	if s >= e || depth > maxDepth || r.over() {
+	if s >= e || depth > maxDepth || r.over() || !r.enter() {
 		return nil
 	}
-	if q := topLevel(ts, s, e, "?"); q >= 0 {
-		c := topLevel(ts, q+1, e, ":")
+	defer r.leave()
+	if q := topLevel(f, s, e, "?"); q >= 0 {
+		c := topLevel(f, q+1, e, ":")
 		if c < 0 || q-s > maxCondLen {
 			return nil
 		}
@@ -582,7 +607,7 @@ func (r *resolver) expression(u *unit, f *file, s, e, at, depth int) []string {
 		return capped(append(a, b...))
 	}
 	for _, op := range []string{"||", "??"} {
-		if o := topLevel(ts, s, e, op); o >= 0 {
+		if o := topLevel(f, s, e, op); o >= 0 {
 			// a variable the build left unset, or a parameter no call
 			// gave, is undefined, so the right side is the value; a known
 			// left side is the value; anything else is unknown
@@ -620,8 +645,12 @@ func capped(v []string) []string {
 	return v
 }
 
-// topLevel returns the first op at the bracket depth of ts[s], or -1.
-func topLevel(ts []tok, s, e int, op string) int {
+// topLevel returns the first op at the bracket depth of f.ts[s], or -1.
+// A bracket closed within e is stepped over through the file's table, so
+// a span read again at each level of nested calls costs its own operators,
+// not every token inside its brackets.
+func topLevel(f *file, s, e int, op string) int {
+	ts := f.ts
 	depth := 0
 	for j := s; j < e; j++ {
 		t := ts[j]
@@ -630,6 +659,10 @@ func topLevel(ts []tok, s, e int, op string) int {
 		}
 		switch t.v {
 		case "(", "[", "{":
+			if p := int(f.pair[j]); depth == 0 && p > j && p < e {
+				j = p
+				continue
+			}
 			depth++
 		case ")", "]", "}":
 			depth--
@@ -728,7 +761,9 @@ func (r *resolver) value(u *unit, n node, at, depth int) ([]string, int) {
 		v := r.expression(u, n.f, n.lo, n.hi, at, depth+1)
 		return v, used(v)
 	case 'j':
-		return r.evaluate(u, r.joinedNodes(n), at, depth+1, true)
+		nodes := r.joinedNodes(n)
+		v, k := r.evaluate(u, nodes, at, depth+1, true)
+		return baseJoined(nodes, n.s, v), k
 	case 'c':
 		v := r.returned(u, n, depth+1)
 		if v == nil {
@@ -737,6 +772,43 @@ func (r *resolver) value(u *unit, n node, at, depth int) ([]string, int) {
 		return v, max(used(v), 1) // the function counts as a name used
 	}
 	return nil, 0
+}
+
+// baseJoined takes off what is in front of an unknown value that the
+// first element of a join that is not empty gives - ["", base, path].join("/"),
+// a helper's way to put a base in front of a path: what it joins in front
+// is the base, and a value whose base is unknown starts with it, as
+// base + "/" + path does. A slash written in front of an unknown -
+// `/${locale}/api` - is a path, and stays one.
+func baseJoined(nodes []node, sep string, vals []string) []string {
+	empty := 0
+	for k := 0; k < len(nodes); k += 2 {
+		if s, ok := elementLiteral(nodes[k]); !ok || s != "" {
+			break
+		}
+		empty++
+	}
+	if empty == 0 || sep == "" {
+		return vals
+	}
+	lead := strings.Repeat(sep, empty)
+	out := vals[:0:0]
+	for _, v := range vals {
+		if rest, ok := strings.CutPrefix(v, lead); ok && strings.HasPrefix(rest, unknown) {
+			v = rest
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+// elementLiteral is the string an element of a join is written as, where
+// it is one.
+func elementLiteral(n node) (string, bool) {
+	if n.k == 'g' && len(n.group) == 1 {
+		n = n.group[0]
+	}
+	return literalOf(n)
 }
 
 // joined reports whether the array literal at open is joined at once by a
@@ -824,9 +896,10 @@ func followed(f *file, i int) bool {
 // is a single returned expression: () => `/api/pets` or
 // function(){ return x }. Its parameters are unknown.
 func (r *resolver) returned(u *unit, n node, depth int) []string {
-	if depth > maxDepth || r.over() {
+	if depth > maxDepth || r.over() || !r.enter() {
 		return nil
 	}
+	defer r.leave()
 	name := n.names[0]
 	o := u.owner(name)
 	if o == nil || o.bound[name] != 1 {
@@ -859,6 +932,11 @@ func (r *resolver) returned(u *unit, n node, depth int) []string {
 		start = s.def.at
 	}
 	if s, ok := f.functions().at[start]; ok {
+		if r.reading[s] {
+			// a function whose value is read while reading it - it calls
+			// itself, directly or through others: what it returns is unknown
+			return nil
+		}
 		lo, hi := s.def.lo, s.def.hi
 		if !s.def.expr {
 			// { return x }: nothing after a return runs
@@ -867,7 +945,17 @@ func (r *resolver) returned(u *unit, n node, depth int) []string {
 			}
 			lo, hi = lo+1, exprEnd2(f, lo+1, hi)
 		}
-		if vals := r.callArgs(u, n, s, depth); vals != nil {
+		// the arguments are read where the call is, before the function
+		// is: a call to it among them - join(join(a, b), c) - is another
+		// call, not the function calling itself
+		vals, given := r.callArgs(u, n, s, depth)
+		if r.reading == nil {
+			r.reading = map[*unit]bool{}
+		}
+		r.reading[s] = true
+		defer delete(r.reading, s)
+		if vals != nil {
+			r.callDefaults(s, vals, given, depth)
 			// read with the arguments this call gives it
 			saved := r.env
 			r.env = &scope{u: s, vals: vals, up: saved}
@@ -880,20 +968,21 @@ func (r *resolver) returned(u *unit, n node, depth int) []string {
 
 // callArgs returns what the call n gives the parameters of the function s
 // it calls, worked out where the call is: each parameter written as a
-// name, and how many values a rest parameter gets. Nil when the call's
-// arguments cannot be read apart, a spread among them.
-func (r *resolver) callArgs(u *unit, n node, s *unit, depth int) map[string][]string {
+// name, and how many values a rest parameter gets, with how many
+// arguments the call gives. Nil when the call's arguments cannot be read
+// apart, a spread among them.
+func (r *resolver) callArgs(u *unit, n node, s *unit, depth int) (map[string][]string, int) {
 	f := n.f
 	open := n.lo + 2*len(n.names) - 1
 	if f == nil || !f.at(open).p("(") {
-		return nil
+		return nil, 0
 	}
 	shut := f.closing(open)
 	var args []span
 	for k := open + 1; k < shut; {
 		stop := exprEnd2(f, k, shut)
 		if f.at(k).p("...") {
-			return nil
+			return nil, 0
 		}
 		args = append(args, span{k, stop})
 		k = stop + 1
@@ -902,17 +991,10 @@ func (r *resolver) callArgs(u *unit, n node, s *unit, depth int) map[string][]st
 	// what such a function returns may be an object made of it, ref()
 	vals := map[string][]string{}
 	for i, p := range s.def.params {
-		switch d, ok := s.def.defaults[p]; {
-		case p == "":
-		case i < len(args):
-			if v := r.expression(u, f, args[i].lo, args[i].hi, args[i].lo, 0); v != nil {
-				vals[p] = v
-			}
-		case ok && depth < maxDepth:
-			// not given: its default, read where the function is, as deep as
-			// the call that reads it - a default calling a function whose
-			// default calls another is bounded like any chain of calls
-			if v := r.expression(s, s.f, d.lo, d.hi, d.lo, depth+1); v != nil {
+		if p != "" && i < len(args) {
+			// as deep as the call: an argument that is itself a call is a
+			// step further down the same chain
+			if v := r.expression(u, f, args[i].lo, args[i].hi, args[i].lo, depth+1); v != nil {
 				vals[p] = v
 			}
 		}
@@ -922,12 +1004,30 @@ func (r *resolver) callArgs(u *unit, n node, s *unit, depth int) map[string][]st
 		vals[restKey(s.def.rest)] = []string{strconv.Itoa(max(len(args)-first, 0))}
 		for i := max(first, 0); i < len(args); i++ {
 			// each value it got, for an array that spreads it
-			if v := r.expression(u, f, args[i].lo, args[i].hi, args[i].lo, 0); v != nil {
+			if v := r.expression(u, f, args[i].lo, args[i].hi, args[i].lo, depth+1); v != nil {
 				vals[restKey(s.def.rest)+"\x00"+strconv.Itoa(i-first)] = v
 			}
 		}
 	}
-	return vals
+	return vals, len(args)
+}
+
+// callDefaults adds to vals the defaults of the parameters of s a call
+// with given arguments leaves out, read where the function is, as deep as
+// the call that reads them: a default calling a function whose default
+// calls another is bounded like any chain of calls. They are read with s
+// marked as being read, so a default that calls s is unknown.
+func (r *resolver) callDefaults(s *unit, vals map[string][]string, given, depth int) {
+	if depth >= maxDepth {
+		return
+	}
+	for i, p := range s.def.params {
+		if d, ok := s.def.defaults[p]; ok && p != "" && i >= given {
+			if v := r.expression(s, s.f, d.lo, d.hi, d.lo, depth+1); v != nil {
+				vals[p] = v
+			}
+		}
+	}
 }
 
 // definer follows an imported name to the module that defines it, and
@@ -1258,9 +1358,10 @@ func product(a, b []string) []string {
 // path follows it, written or evaluated: a host followed by a path is the
 // path.
 func (r *resolver) evaluate(u *unit, nodes []node, at, depth int, strict bool) ([]string, int) {
-	if len(nodes) == 0 || depth > maxDepth || r.over() {
+	if len(nodes) == 0 || depth > maxDepth || r.over() || !r.enter() {
 		return nil, 0
 	}
+	defer r.leave()
 	vals := make([][]string, len(nodes))
 	names := make([]int, len(nodes))
 	for i, n := range nodes {
@@ -1303,6 +1404,18 @@ func (r *resolver) evaluate(u *unit, nodes []node, at, depth int, strict bool) (
 	}
 	return outs, used
 }
+
+// enter counts an evaluation that starts inside those under way, and
+// reports false, starting none, past maxNesting. Each that enters leaves.
+func (r *resolver) enter() bool {
+	if r.nest >= maxNesting {
+		return false
+	}
+	r.nest++
+	return true
+}
+
+func (r *resolver) leave() { r.nest-- }
 
 // over reports whether ctx is done. It is called often, so it checks ctx
 // only once every 4096 calls, and stays true once it is.

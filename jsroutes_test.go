@@ -69,6 +69,11 @@ func TestResolve(t *testing.T) {
 		{"another binding of defaulted options makes them unknown", []string{"a.js: function w(u,o){o=o||{};[o]=list;return fetch(u,o)}w('/api/a/list',{method:'PUT'})"}, []string{"/api/a/list"}},
 		{"a verb imported from a module read but not sending there", []string{`a.js: export function post(u){queue.push(u)}`, `b.js: import{post}from"./a.js";post("/users/list")`}, nil},
 		{"a call that fills a function with a base is no request of its own", []string{`a.js: const w=(u,o)=>fetch("/api"+u,o);const h=()=>{w("/users/list",{method:"post"})};document.addEventListener("click",h);w("/users/"+id,{method:"post"})`}, []string{"POST /api/users/list", "POST /api/users/{x}"}},
+		// unknown values with nothing of a name between them are one value,
+		// as one unknown is; known text before an unknown last part is not
+		{"unknown values joined in a last segment", []string{"a.js: fetch(\"/apis/storage/\"+a+b);fetch(`/apis/items/${a}:${b}`);fetch(`/apis/files/${a}.${b}`)"}, []string{"GET /apis/files/{x}", "GET /apis/items/{x}", "GET /apis/storage/{x}"}},
+		{"an instance field of unknown values joined", []string{"a.js: const u=`/apis/user-storage`;function g(e){return fetch(u+e.url,{method:e.method})}class h{constructor(e){this.n=`${e}:${this.k}`}f(){return g({url:`/${this.n}`,method:\"GET\"})}}"}, []string{"GET /apis/user-storage/{x}"}},
+		{"known text before an unknown last part", []string{"a.js: fetch(\"/apis/items/x\"+a+\":\"+b);fetch(\"/apis/items/\"+a+\"1\"+b);fetch(`/${a}${b}`)"}, nil},
 		{"a parameter and an extension in a segment", []string{"a.js: class S{get(id){return fetch(`/currencies/${id}.json`).then(r=>r.json())}}"}, []string{"GET /currencies/{x}.json"}},
 		{"a parameter and other text in a segment is not read", []string{"a.js: function a(p){return fetch('/api/users'+p)}function b(p){return fetch(`/xl/comments${p}.xml`)}"}, nil},
 		{"a host that runs into an unknown", []string{"a.js: const p=x?'next':`v${V.major}`;fetch(`https://${p}.angular.dev`+'/errors/list');fetch(`https://api${n}.example.com/v1/items`)"}, []string{"GET https://next.angular.dev/errors/list"}},
@@ -384,6 +389,10 @@ func TestResolve_Fragments(t *testing.T) {
 		{[]string{`a.js: const h=axios.create({baseURL:"/api/v3"});h.interceptors.use(f)`}, nil},
 		{[]string{"a.js: const c=`.${p}-tooltip`;el.className=c+\" x\""}, nil},
 		{[]string{"a.js: const B=\"/api/v2\";const h=axios.create({baseURL:B});const d=id=>h.delete(`/users/${id}`);d(7)"}, []string{"/api/v2", "/users/{x}"}},
+		// a path whose items a route addresses - /books of /books/{x} - is a
+		// collection an API serves too, not a fragment; a base is
+		{[]string{"a.js: const L=\"/api/v1/books\",F=\"/api/v1/fonts\";fetch(`${L}/${id}`);fetch(`${L}/${id}/file`);fetch(`${F}/families`)"}, []string{"/api/v1/fonts", "{x}/families", "{x}/{x}", "{x}/{x}/file"}},
+		{[]string{"a.js: const B=\"/api/v1\";const req=(p,o)=>fetch(`${B}/${p}`,o);req(x);req(y,{method:\"POST\"});fetch(B+\"/\"+a+\"/\"+b)"}, []string{"/", "/api/v1", "{x}/{x}"}},
 		// the pieces of an argument that filled a function's routes, and of
 		// a value sent with unknown parts, are no routes of their own
 		{[]string{"a.js: const w=(u,p)=>{p=p||{};return fetch(u,p)};const h=e=>{w('/comments/'+e.id+'/delete',{method:'post'})};document.addEventListener('click',h);w('/comments/'+c+'/reply')"}, []string{"/comments/", "/delete", "/reply"}},
@@ -446,6 +455,12 @@ func FuzzResolve(f *testing.F) {
 	for _, s := range []string{
 		`const b="/api";fetch(b+"/x")`, "class S{b=`/a`;g(i){return this.h.get(`${this.b}/${i}`)}}",
 		`import{a as b}from"./x.js";export{c as d}`, `x({1:(e,t,n)=>{n.d(t,{A:()=>r});var r="/q"}})`,
+		`function lf(a,b){return a+b}function lh(e){return e.k?lf(lh(e.o),lh(e.i)):e}fetch("/api/x"+lh(q))`,
+		// functions that hand themselves, or each other, on with a client
+		`class S{constructor(h){this.h=h}l(){return this.h.get("/a/b")}}function A(p){reg(B,p);return new S(p)}function B(q){reg(A,q);return new S(q)}`,
+		`class S{constructor(h){this.h=h}l(){return this.h.get("/a/b")}}function poll(h){new S(h).l();setTimeout(poll,5,h)}`,
+		`class S{constructor(h){this.h=h}l(){return this.h.get("/a/b")}}const p={install(a,h){a.use(p,h);a.s=new S(h)}}`,
+		`class S{constructor(h){this.h=h}l(){return this.h.get("/a/b")}}function F0(p){app.$s=new S(p)}function F1(q){reg(F0,q);reg(F0,q)}function F2(q){reg(F1,q);reg(F1,q)}reg(F2,1)`,
 	} {
 		f.Add(s)
 	}

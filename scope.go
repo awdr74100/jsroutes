@@ -1,6 +1,7 @@
 package jsroutes
 
 import (
+	"context"
 	"maps"
 	"math"
 	"slices"
@@ -12,6 +13,7 @@ import (
 // top level), computed once so structural queries never rescan the
 // script.
 type file struct {
+	late    func() bool // whether the deadline has passed, asked by the passes that read the file; nil when there is none
 	key     string
 	ts      []tok
 	pair    []int32
@@ -24,6 +26,8 @@ type file struct {
 	scopes  []*unit        // every scope, ordered by start
 	scopeOf []int32        // innermost scope of each token
 	cls     []class        // classes, ordered by start
+	byName  map[string]int // each class name's index in cls, -1 for a name two classes have: see className
+	module  int            // 1 written as a module, -1 not, 0 not yet read: see esModule
 	settled bool           // bindings are final, so lookups may be cached
 	read    map[objKey]any // cached reads of object literals, by opening brace
 	funcs   *funcIndex     // functions, indexed on first use
@@ -202,22 +206,25 @@ type unit struct {
 	params []string
 	parent *unit
 
-	bound    map[string]int      // number of times each name is bound here
-	names    map[string]span     // names bound once, and the expression they are bound to
-	picks    map[string]picked   // names destructured from a member path: {k: e} = a.b gives e a.b.k
-	objects  map[string]object   // names bound once to an object literal of strings
-	literals map[string]span     // names bound once to an object literal, where it is written
-	imports  map[string]imported // names bound by an import
-	exports  map[string]exported // exports, by exported name
-	mutable  map[string]bool     // names whose object may be changed
-	outward  []outward           // effects on other units' exports
-	fn       bool                // a function scope, read for one call at a time
-	block    bool                // a block or for loop with let, const or class of its own
-	tally    tally               // values given to its names
-	idx      int                 // index among the file's scopes
-	def      definition          // a function's definition
-	owners   map[string]*unit    // cached lookups: name to binding scope, nil if unbound
-	toks     []int32             // tokens it owns, in order
+	bound        map[string]int           // number of times each name is bound here
+	names        map[string]span          // names bound once, and the expression they are bound to
+	picks        map[string]picked        // names destructured from a member path: {k: e} = a.b gives e a.b.k
+	objects      map[string]object        // names bound once to an object literal of strings
+	literals     map[string]span          // names bound once to an object literal, where it is written
+	imports      map[string]imported      // names bound by an import
+	exports      map[string]exported      // exports, by exported name
+	mutable      map[string]bool          // names whose object may be changed
+	importers    map[string]bool          // exports a module importing them writes or hands on
+	outward      []outward                // effects on other units' exports
+	fn           bool                     // a function scope, read for one call at a time
+	block        bool                     // a block or for loop with let, const or class of its own
+	tally        tally                    // values given to its names
+	idx          int                      // index among the file's scopes
+	def          definition               // a function's definition
+	owners       map[string]*unit         // cached lookups: name to binding scope, nil if unbound
+	toks         []int32                  // tokens it owns, in order
+	methodWrites map[string][]methodWrite // what each name's method is set to here: see methodWritesOf
+	paramAt      map[string]int           // each parameter's index, -1 for a name only a pattern binds: see paramIndex
 }
 
 type span struct{ lo, hi int }
@@ -787,54 +794,66 @@ func objectAt(f *file, i, depth int) object {
 // to a string or compared. JavaScript has no other way to change an
 // object, so an object with none of these uses keeps its literal value.
 // Each use of a name is resolved to the scope that binds it there.
-func escapes(f *file) {
+func escapes(ctx context.Context, f *file) {
 	for _, s := range f.scopes {
 		s.mutable = map[string]bool{}
 		s.outward = nil
 	}
-	for i, t := range f.ts {
-		if t.k != kID {
-			continue
+	for i := range f.ts {
+		if i&4095 == 0 && ctx.Err() != nil {
+			return // read stops here, and drops the file
 		}
-		prev, next := f.at(i-1), f.at(i+1)
-		if prev.p(".") || prev.p("?.") || prev.k == kID && (prev.v == "import" || prev.v == "as") || next.id("as") {
-			continue
-		}
-		u := f.unitAt(i).owner(t.v)
-		if u == nil {
-			continue
-		}
-		_, obj := u.objects[t.v]
-		imp, isImport := u.imports[t.v]
-		if !obj && !isImport || definedHere(f, i, obj) || inExportList(f, i) || inImportList(f, i) {
-			continue
-		}
-		path, known, end := memberPathAt(f, i)
-		if d, ok := destructuringAt(f, i-1); ok && d.src != nil && d.srcAt == i {
-			// a pattern reads the members it names: only one that holds an
-			// object gives that object away
-			for _, k := range d.keys {
-				if k.rest {
-					u.gave(t.v, imp, isImport, path, known)
-					break
-				}
-				u.gave(t.v, imp, isImport, append(slices.Clone(path), k.key), known)
+		escapeAt(f, i)
+	}
+}
+
+// escapeAt records what the use of a name at i does to its object, as
+// escapes counts it.
+func escapeAt(f *file, i int) {
+	t := f.ts[i]
+	if t.k != kID {
+		return
+	}
+	prev, next := f.at(i-1), f.at(i+1)
+	// an arrow's parameter, a => ..., is its binding: looked up, an arrow
+	// nested in a thousand others walks a thousand scopes
+	if prev.p(".") || prev.p("?.") || prev.k == kID && (prev.v == "import" || prev.v == "as") || next.id("as") || next.p("=>") {
+		return
+	}
+	u := f.unitAt(i).owner(t.v)
+	if u == nil {
+		return
+	}
+	_, obj := u.objects[t.v]
+	imp, isImport := u.imports[t.v]
+	if !obj && !isImport || definedHere(f, i, obj) || inExportList(f, i) || inImportList(f, i) {
+		return
+	}
+	path, known, end := memberPathAt(f, i)
+	if d, ok := destructuringAt(f, i-1); ok && d.src != nil && d.srcAt == i {
+		// a pattern reads the members it names: only one that holds an
+		// object gives that object away
+		for _, k := range d.keys {
+			if k.rest {
+				u.gave(t.v, imp, isImport, path, known)
+				break
 			}
-			continue
+			u.gave(t.v, imp, isImport, append(slices.Clone(path), k.key), known)
 		}
-		switch {
-		case len(path) > 0 && memberWritten(f, i):
-			u.changed(t.v, imp, isImport, path, known)
-		case len(path) == 1 && f.at(end).p("(") && obj && thisless(f, u.tally.value[t.v], path[0]):
-			// a function it holds that cannot change it through this
-		case len(path) > 0 && f.at(end).p("("):
-			// a method call: its receiver is the method's this
-			u.gave(t.v, imp, isImport, path[:len(path)-1], known)
-		case readOnly(prev, f.at(end)):
-			// converted to a string or compared
-		default:
-			u.gave(t.v, imp, isImport, path, known)
-		}
+		return
+	}
+	switch {
+	case len(path) > 0 && memberWritten(f, i):
+		u.changed(t.v, imp, isImport, path, known)
+	case len(path) == 1 && f.at(end).p("(") && obj && thisless(f, u.tally.value[t.v], path[0]):
+		// a function it holds that cannot change it through this
+	case len(path) > 0 && f.at(end).p("("):
+		// a method call: its receiver is the method's this
+		u.gave(t.v, imp, isImport, path[:len(path)-1], known)
+	case readOnly(prev, f.at(end)):
+		// converted to a string or compared
+	default:
+		u.gave(t.v, imp, isImport, path, known)
 	}
 }
 
@@ -1015,4 +1034,41 @@ func thisless(f *file, sp span, key string) bool {
 		}
 	}
 	return true
+}
+
+// paramIndex returns the index of the parameter name of a function, or -1:
+// a function of thousands of parameters is not searched once for each.
+func (u *unit) paramIndex(name string) int {
+	if u.paramAt == nil {
+		u.paramAt = make(map[string]int, len(u.def.params))
+		for i, p := range u.def.params {
+			if _, seen := u.paramAt[p]; !seen && p != "" {
+				u.paramAt[p] = i
+			}
+		}
+		for _, p := range u.def.bound() {
+			if _, seen := u.paramAt[p]; !seen {
+				u.paramAt[p] = -1
+			}
+		}
+	}
+	if i, ok := u.paramAt[name]; ok {
+		return i
+	}
+	return -1
+}
+
+// bindsParam reports whether the function's parameters bind name, in any
+// pattern.
+func (u *unit) bindsParam(name string) bool {
+	u.paramIndex(name)
+	_, ok := u.paramAt[name]
+	return ok
+}
+
+// gone reports, every few thousand tokens, whether the deadline has passed
+// while a pass reads the file at i: the file is then dropped whole, so a
+// pass may stop where it is.
+func (f *file) gone(i int) bool {
+	return i&4095 == 4095 && f.late != nil && f.late()
 }

@@ -49,7 +49,9 @@ and says so.
 - **Deterministic.** The same scripts give the same routes in the same
   order. Map iteration order never reaches output.
 - **Fragments are honest.** A literal is a fragment only if every
-  appearance of it went into a route that was built.
+  appearance of it went into a route that was built, and none of those
+  routes addresses an item of it: `/books` of `/books/{x}` is a path of
+  its own.
 
 ## Rules of the command
 

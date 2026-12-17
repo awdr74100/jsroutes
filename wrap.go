@@ -93,23 +93,32 @@ func (g *fn) methodWrites(p string) []methodWrite {
 // Object.assign(name, {method: "PUT"}). A write it cannot read - another
 // value, another object merged in - leaves the method unknown.
 func methodWritesOf(u *unit, name string) []methodWrite {
-	f := u.f
-	var out []methodWrite
-	for _, i32 := range u.toks {
-		i := int(i32)
-		if !f.ts[i].id(name) || f.at(i-1).p(".") || f.at(i-1).p("?.") {
-			continue
-		}
-		switch {
-		case f.at(i+1).p(".") && f.at(i+2).id("method"):
-			out = appendWrite(out, f, name, i+3)
-		case f.at(i+1).p("[") && f.at(i+2).is(kStr, "method") && f.at(i+3).p("]"):
-			out = appendWrite(out, f, name, i+4)
-		case f.at(i-1).p("(") && f.at(i-2).id("assign") && f.at(i-3).p(".") && f.at(i-4).id("Object") && f.at(i+1).p(","):
-			out = appendAssigned(out, f, i+2)
+	if u.methodWrites == nil {
+		// every name's writes in one pass over the unit, so that a
+		// function of many parameters is not read once for each
+		u.methodWrites = map[string][]methodWrite{}
+		f := u.f
+		for _, i32 := range u.toks {
+			i := int(i32)
+			t := f.ts[i]
+			if t.k != kID || f.at(i-1).p(".") || f.at(i-1).p("?.") {
+				continue
+			}
+			w := u.methodWrites[t.v]
+			switch {
+			case f.at(i+1).p(".") && f.at(i+2).id("method"):
+				w = appendWrite(w, f, t.v, i+3)
+			case f.at(i+1).p("[") && f.at(i+2).is(kStr, "method") && f.at(i+3).p("]"):
+				w = appendWrite(w, f, t.v, i+4)
+			case f.at(i-1).p("(") && f.at(i-2).id("assign") && f.at(i-3).p(".") && f.at(i-4).id("Object") && f.at(i+1).p(","):
+				w = appendAssigned(w, f, i+2)
+			default:
+				continue
+			}
+			u.methodWrites[t.v] = w
 		}
 	}
-	return out
+	return u.methodWrites[name]
 }
 
 // appendWrite reads the assignment at j to name.method, if there is one.
@@ -875,11 +884,11 @@ func (r *resolver) spreadOther(at *unit, f *file, sp span, pos int, vals []strin
 // what each object literal would, together.
 func (r *resolver) spreadChoice(at *unit, f *file, in span, pos int, vals []string, known bool) ([]string, bool) {
 	ts := f.ts
-	q := topLevel(ts, in.lo, in.hi, "?")
+	q := topLevel(f, in.lo, in.hi, "?")
 	if q < 0 {
 		return nil, false
 	}
-	c := topLevel(ts, q+1, in.hi, ":")
+	c := topLevel(f, q+1, in.hi, ":")
 	if c < 0 {
 		return nil, false
 	}
@@ -908,12 +917,13 @@ func (r *resolver) spreadChoice(at *unit, f *file, in span, pos int, vals []stri
 // methodChoice evaluates a method's value: each branch of a choice, and
 // undefined, void 0 or null as no method, which sends GET.
 func (r *resolver) methodChoice(u *unit, f *file, s, e, at int) []string {
-	if s >= e {
+	if s >= e || !r.enter() {
 		return nil
 	}
+	defer r.leave()
 	ts := f.ts
-	if q := topLevel(ts, s, e, "?"); q >= 0 {
-		c := topLevel(ts, q+1, e, ":")
+	if q := topLevel(f, s, e, "?"); q >= 0 {
+		c := topLevel(f, q+1, e, ":")
 		if c < 0 {
 			return nil
 		}
@@ -1186,6 +1196,14 @@ func (r *resolver) withInstance(k fnKey, read func()) {
 func (r *resolver) instanceField(f *file, i int) (base []string, known, applies bool) {
 	in := r.inst
 	if in == nil {
+		// no instance: an injected client has the base every new C(...)
+		// in the scripts agrees on
+		names, at := clientAt(f, i)
+		if len(names) == 2 && names[0] == "this" {
+			if b, ok := r.injectedBase(f, at, names); ok && b != nil {
+				return b, true, true
+			}
+		}
 		return nil, false, false
 	}
 	names, _ := clientAt(f, i)
@@ -1259,7 +1277,7 @@ func (r *resolver) assigned(in *instance, cf *file, c *class, name string) (sp s
 		if ctor == nil || cf.unitAt(at).owner(p) != ctor {
 			return span{}, false, true // not a constructor's parameter
 		}
-		k := slices.Index(ctor.def.params, p)
+		k := ctor.paramIndex(p)
 		a, given := r.ctorArg(in, k)
 		if !given {
 			continue
@@ -1287,7 +1305,7 @@ func (r *resolver) assigned(in *instance, cf *file, c *class, name string) (sp s
 // ctor.
 func usesParams(f *file, sp span, ctor *unit) bool {
 	for j := sp.lo; j < sp.hi; j++ {
-		if t := f.ts[j]; t.k == kID && !f.at(j-1).p(".") && slices.Contains(ctor.def.params, t.v) && f.unitAt(j).owner(t.v) == ctor {
+		if t := f.ts[j]; t.k == kID && !f.at(j-1).p(".") && ctor.paramIndex(t.v) >= 0 && f.unitAt(j).owner(t.v) == ctor {
 			return true
 		}
 	}
@@ -1313,6 +1331,9 @@ func (r *resolver) clientOf(f *file, sp span, in *instance, ctor *unit, depth in
 			}
 			return r.clientOf(in.f, a, nil, nil, depth+1)
 		}
+		if r.handedIn(f, sp, depth) {
+			return nil, true // handed in by the framework: a client with no base the scripts show
+		}
 		return r.namedClient(f, sp.lo, name, depth)
 	}
 	if f.at(sp.hi - 1).p(")") {
@@ -1331,12 +1352,16 @@ func (r *resolver) ctorParam(in *instance, ctor *unit, f *file, i int, name stri
 	if in == nil || ctor == nil || f.unitAt(i).owner(name) != ctor {
 		return 0, false
 	}
-	k := slices.Index(ctor.def.params, name)
+	k := ctor.paramIndex(name)
 	return k, k >= 0
 }
 
 // namedClient reads the client a name holds where it is used at i.
 func (r *resolver) namedClient(f *file, i int, name string, depth int) ([]string, bool) {
+	if !r.enter() {
+		return nil, false // too deep to know: unknown, so nothing is printed without it
+	}
+	defer r.leave()
 	u := f.unitAt(i)
 	o := u.owner(name)
 	if o == nil {
@@ -1684,9 +1709,10 @@ func cutDot(s string) (string, string) {
 // fill substitutes a call's arguments into the function's requests and
 // into the calls it makes in turn.
 func (r *resolver) fill(fns map[fnKey]*fn, g *fn, in given, emit func(*file, int, string, string, []string), filled map[*file]map[int]bool, depth int) {
-	if depth >= maxCalls || r.over() {
+	if depth >= maxCalls || r.over() || !r.enter() {
 		return
 	}
+	defer r.leave()
 	// a function sends the same requests for the same arguments, so read
 	// it again only to go deeper than before. A nested function also reads
 	// its enclosing function's parameters, so it is read for every call.

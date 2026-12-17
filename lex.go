@@ -109,11 +109,20 @@ var beforeRegex = map[string]bool{
 // unclosed template or comment ends at the end of the script. Each byte is
 // read a bounded number of times, whatever the input.
 func lex(src string, limit int) []tok {
+	return lexUntil(src, limit, nil)
+}
+
+// lexUntil is lex, stopping early where stop, asked every few thousand
+// tokens, says to: a script of megabytes is read within a deadline.
+func lexUntil(src string, limit int, stop func() bool) []tok {
 	// real bundles average about one token per three bytes; growing from
 	// empty would copy the slice some twenty times on a large bundle
 	out := make([]tok, 0, min(len(src)/3+16, limit))
 	i, n := 0, len(src)
 	for i < n && len(out) < limit {
+		if stop != nil && len(out)&4095 == 4095 && stop() {
+			return out
+		}
 		if j, skip := skipped(src, i); skip {
 			if j < 0 {
 				return out

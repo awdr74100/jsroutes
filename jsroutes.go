@@ -119,6 +119,7 @@ func Resolve(ctx context.Context, scripts []Script, resolve func(from, spec stri
 			files = append(files, f)
 		}
 	}
+	r.files = files
 	r.aliases()
 	r.spread()
 	return r.routes(files)
@@ -161,25 +162,42 @@ func readAll(ctx context.Context, scripts []Script, resolve func(from, spec stri
 // its imports and exports, and the writes that can change its objects.
 // It returns nil if ctx is done first.
 func read(ctx context.Context, s Script, resolve func(from, spec string) string) *file {
-	f := newFile(s.URL, lex(s.Source, MaxTokens))
-	if ctx.Err() != nil {
+	done := func() bool { return ctx.Err() != nil }
+	f := newFile(s.URL, lexUntil(s.Source, MaxTokens, done))
+	f.late = done
+	if done() {
 		return nil // a partly read file is dropped entirely
 	}
 	scopesOf(f, modulesOf(f))
+	if done() {
+		return nil
+	}
 	f.cls = classesOf(f)
-	for _, u := range f.scopes {
+	if done() {
+		return nil
+	}
+	for k, u := range f.scopes {
+		if k&255 == 255 && done() {
+			return nil
+		}
 		u.declare()
 		u.bound, u.imports, u.exports = map[string]int{}, map[string]imported{}, map[string]exported{}
 	}
 	f.require, f.requireUnit = runtimeRequire(f)
-	for _, u := range f.scopes {
+	for k, u := range f.scopes {
+		if k&255 == 255 && done() {
+			return nil
+		}
 		u.links(resolve) // resolve the modules each scope imports
 	}
-	if ctx.Err() != nil {
+	if done() {
 		return nil
 	}
 	writes(f)
-	for _, u := range f.scopes {
+	for k, u := range f.scopes {
+		if k&255 == 255 && done() {
+			return nil
+		}
 		u.settleNames()
 		u.settle()
 	}
@@ -188,7 +206,10 @@ func read(ctx context.Context, s Script, resolve func(from, spec string) string)
 	}
 	f.settled = true
 	picks(f)
-	escapes(f)
+	escapes(ctx, f)
+	if ctx.Err() != nil {
+		return nil
+	}
 	aliasWrites(f)
 	return f
 }
@@ -258,6 +279,9 @@ func (u *unit) settle() {
 func (r *resolver) spread() {
 	for _, u := range r.units {
 		for _, o := range u.outward {
+			if r.over() {
+				return
+			}
 			r.change(o, 0)
 		}
 	}
@@ -275,7 +299,7 @@ func (r *resolver) usedAlone(files []*file) map[memoKey]bool {
 				return out
 			}
 			prev, next := f.at(i-1), f.at(i+1)
-			if t.k != kID || prev.p(".") || prev.p("?.") || prev.p("+") || next.p("+") || next.p("=") ||
+			if t.k != kID || prev.p(".") || prev.p("?.") || prev.p("+") || next.p("+") || next.p("=") || next.p("=>") ||
 				prev.k == kID && (declarators[prev.v] || prev.v == "import" || prev.v == "as") || next.id("as") ||
 				inImportList(f, i) || inExportList(f, i) || clientBaseAt(f, i) {
 				continue
@@ -338,6 +362,9 @@ func (r *resolver) definition(k memoKey) memoKey {
 // a name bound to a primitive, such as a string, cannot change by
 // escaping. An escaped namespace exposes every name it exports.
 func (r *resolver) change(o outward, depth int) {
+	if r.over() {
+		return
+	}
 	for range maxDepth {
 		m, ok := r.units[o.mod]
 		if !ok || depth > maxDepth {
@@ -374,6 +401,10 @@ func (r *resolver) change(o outward, depth int) {
 			}
 		}
 		m.mutable[e.local] = true
+		if m.importers == nil {
+			m.importers = map[string]bool{}
+		}
+		m.importers[e.local] = true
 		return
 	}
 }
@@ -1125,13 +1156,42 @@ func (sc *scan) result() Result {
 			}
 		}
 	}
+	items := collections(res.Routes)
 	for s := range sc.consumed {
-		if standalone[s] <= 0 && !marked(s) {
+		if standalone[s] <= 0 && !marked(s) && !items[s] {
 			res.Fragments = append(res.Fragments, s)
 		}
 	}
 	sort.Strings(res.Fragments)
 	return res
+}
+
+// collections returns the paths that routes address an item of: a path
+// a route continues with a part the call fills and then a part of its own
+// - /books of /books/{x}/file. An API serves the collection at that path
+// too, so a path written whole that went only into such routes is still a
+// path of its own, not a fragment: /books, unlike the /api of a helper's
+// `${base}/${path}`, whose filled part is the rest of any path.
+func collections(routes []Route) map[string]bool {
+	out := map[string]bool{}
+	for _, rt := range routes {
+		p := rt.Path
+		if m := hostPart.FindStringSubmatch(p); m != nil {
+			p = m[2]
+		}
+		for k := 0; ; {
+			i := strings.Index(p[k:], "/{x}/")
+			if i < 0 {
+				break
+			}
+			i += k
+			if rest := p[i+len("/{x}/"):]; i > 0 && rest != "" && !strings.HasPrefix(rest, "{x}") {
+				out[p[:i]] = true
+			}
+			k = i + 1
+		}
+	}
+	return out
 }
 
 // marked reports whether s holds a control byte: the marks evaluation
@@ -1430,6 +1490,11 @@ func segments(v string) ([]string, bool) {
 		case s == unknown:
 			out = append(out, "{x}")
 			continue
+		case strings.Contains(s, unknown) && !wordIn(strings.ReplaceAll(s, unknown, "")):
+			// unknown values and nothing of a name between them - ${a}${b},
+			// ${a}:${b} - are one value, as one unknown is
+			out = append(out, "{x}")
+			continue
 		case strings.Contains(s, unknown):
 			if strings.HasSuffix(s, unknown) && last(v, s) {
 				// known text, then an unknown part that could continue
@@ -1462,6 +1527,12 @@ func segments(v string) ([]string, bool) {
 		out = append(out, s)
 	}
 	return out, true
+}
+
+// wordIn reports whether s holds a letter or a digit: text that names
+// something, not only punctuation between values.
+func wordIn(s string) bool {
+	return strings.IndexFunc(s, func(c rune) bool { return unicode.IsLetter(c) || unicode.IsDigit(c) }) >= 0
 }
 
 // asset matches a file a page loads to render itself, such as an image,
