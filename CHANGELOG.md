@@ -1,5 +1,43 @@
 # Changelog
 
+## v0.2.0
+
+[compare changes](https://github.com/awdr74100/jsroutes/compare/v0.1.0...v0.2.0)
+
+### 🚀 Enhancements
+
+- **fetch:** Read import maps, and follow and link the modules they name ([#8](https://github.com/awdr74100/jsroutes/pull/8))
+- **resolve:** Read API clients written as classes and objects, each instance with its own base ([#12](https://github.com/awdr74100/jsroutes/pull/12))
+- **resolve:** Report a route behind a base read at run time as partial ([#18](https://github.com/awdr74100/jsroutes/pull/18))
+
+### 🩹 Fixes
+
+- **repo:** Give the release the notes git-cliff writes ([#1](https://github.com/awdr74100/jsroutes/pull/1))
+- **repo:** Link each changelog entry to its pull request, as figwright does ([#4](https://github.com/awdr74100/jsroutes/pull/4))
+- **resolve:** Read destructured settings, methods through spread options, and drop what no request sends ([#9](https://github.com/awdr74100/jsroutes/pull/9))
+- **resolve:** Read a function's names once per call, so nested names stay linear ([#10](https://github.com/awdr74100/jsroutes/pull/10))
+- **resolve:** Read what real Rails apps send - request.js verbs, defaulted options, name.json, pieces of a route ([#11](https://github.com/awdr74100/jsroutes/pull/11))
+- **fetch:** Never let a request past the page's budget be sent ([#13](https://github.com/awdr74100/jsroutes/pull/13))
+- **resolve:** No crash, no lost routes, no wrong bases from instance clients ([#15](https://github.com/awdr74100/jsroutes/pull/15))
+- **resolve:** Leave a base unknown where a pattern, an accessor, a factory or a shadowed class hides it ([#17](https://github.com/awdr74100/jsroutes/pull/17))
+- **resolve:** Leave out a url a wrapper puts a base in front of ([#19](https://github.com/awdr74100/jsroutes/pull/19))
+
+### 📖 Documentation
+
+- **bench:** The realworld benchmark prints 4 routes that are not in the API, not 5 ([#24](https://github.com/awdr74100/jsroutes/pull/24))
+
+### ✅ Tests
+
+- **fetch:** Hold the chunk-flood check to a hang under the race detector ([#5](https://github.com/awdr74100/jsroutes/pull/5))
+- **bench:** Add RealWorld front ends in eight more frameworks ([#6](https://github.com/awdr74100/jsroutes/pull/6))
+- **bench:** Eleven real front ends that call their API through a client of their own ([#7](https://github.com/awdr74100/jsroutes/pull/7))
+- **bench:** A gate that runs main and a change over every real input ([#14](https://github.com/awdr74100/jsroutes/pull/14))
+- **resolve:** Size the chain of defaults so a busy runner stays inside the linear bound ([#16](https://github.com/awdr74100/jsroutes/pull/16))
+
+### ❤️ Contributors
+
+- Roya ([@awdr74100](https://github.com/awdr74100))
+
 ## v0.1.0
 
 ### 🚀 Enhancements
