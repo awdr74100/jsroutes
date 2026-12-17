@@ -37,7 +37,10 @@ and says so.
 - **A value is known only where it cannot be otherwise.** A name stands for
   a value where it is bound once and nothing could change it; anything else
   is unknown, and an unknown in a route's path is `{x}` or no route.
-  Leaving a route out is always preferred to reporting a wrong one.
+  Leaving a route out is always preferred to reporting a wrong one. The one
+  unknown that is reported is a base read at run time in front of a path
+  the code shows: the route is partial (`Result.Partial`, `{base}` in the
+  output), never put on the page's origin.
 - **General rules only.** Every rule follows the language, a bundler's
   output format or an HTTP client's documented API, and rests on what
   survives minification: property names, option keys, call shapes — never

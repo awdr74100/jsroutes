@@ -20,6 +20,11 @@ with -base set to the page the app is served from, and counts
           with a base made up for it
   noise   anything else printed that is in neither list
 
+and, of what it printed as partial ({base} and the rest: a route whose base
+the code reads only at run time), the unknown_base routes it gives with
+the right method, the rest of each matching the part the truth writes;
+a partial route is never a made-up base, so it is never wrong.
+
     python3 -I bench/wrappers/score.py [path to a jsroutes binary]
 """
 
@@ -108,12 +113,14 @@ def score(binary, app, info):
     for f in files:
         args += ["-f", f]
     out = subprocess.run(args, capture_output=True, text=True, check=True).stdout
-    printed = {}
+    printed, partial = {}, {}
     for line in out.splitlines():
         if line:
             r = json.loads(line)
             if r["kind"] == "built":
                 printed.setdefault(norm(r["url"]), set()).add(r.get("method", ""))
+            elif r["kind"] == "partial" and r["url"].startswith("{base}"):
+                partial.setdefault(norm(r["url"][len("{base}") :]), set()).add(r.get("method", ""))
     want = [(split(r), e) for r, e in info["routes"].items()]
     unknown = [(split(r), e) for r, e in info.get("unknown_base", {}).items()]
     other = [split(r)[1] for r in info.get("other", {})]
@@ -139,6 +146,7 @@ def score(binary, app, info):
         else:
             noise.append(label)
     unknown_printed = [f"{m} {u}" for (m, u), _ in unknown if any(ends_with(p, u) for p in printed)]
+    unknown_partial = [f"{m} {u}" for (m, u), _ in unknown if any(same(p, u) and m in ms for p, ms in partial.items())]
     return {
         "files": len(files),
         "want": len(want),
@@ -147,6 +155,8 @@ def score(binary, app, info):
         "missed": [f"{m} {u}" for (m, u), _ in want if f"{m} {u}" not in hit_method],
         "unknown": len(unknown),
         "unknown_printed": unknown_printed,
+        "unknown_partial": unknown_partial,
+        "partial": len(partial),
         "wrong": wrong,
         "noise": noise,
     }
@@ -158,7 +168,16 @@ def main():
         binary = os.path.join(HERE, "work", "jsroutes")
         subprocess.run(["go", "build", "-o", binary, "./cmd/jsroutes"], cwd=ROOT, check=True)
     truth = json.load(open(os.path.join(HERE, "truth.json")))
-    total = {"method": 0, "path": 0, "want": 0, "wrong": 0, "unknown": 0, "unknown_printed": 0, "noise": 0}
+    total = {
+        "method": 0,
+        "path": 0,
+        "want": 0,
+        "wrong": 0,
+        "unknown": 0,
+        "unknown_printed": 0,
+        "unknown_partial": 0,
+        "noise": 0,
+    }
     rows = []
     for app, info in truth["apps"].items():
         s = score(binary, app, info)
@@ -170,7 +189,8 @@ def main():
         print(
             f"   routes: {len(s['method'])}/{s['want']} with method, {len(s['path'])}/{s['want']} paths"
             f" | wrong {len(s['wrong'])}"
-            f" | unknown base printed {len(s['unknown_printed'])}/{s['unknown']}"
+            f" | unknown base printed {len(s['unknown_printed'])}/{s['unknown']},"
+            f" as partial {len(s['unknown_partial'])}/{s['unknown']} ({s['partial']} partial printed)"
             f" | noise {len(s['noise'])}"
         )
         for k in ("missed", "wrong", "unknown_printed", "noise"):
@@ -183,17 +203,20 @@ def main():
         total["wrong"] += len(s["wrong"])
         total["unknown"] += s["unknown"]
         total["unknown_printed"] += len(s["unknown_printed"])
+        total["unknown_partial"] += len(s["unknown_partial"])
         total["noise"] += len(s["noise"])
-    print("\n| app | method | path | wrong | unknown base printed | noise |")
-    print("| --- | --- | --- | --- | --- | --- |")
+    print("\n| app | method | path | wrong | unknown base printed | unknown base as partial | noise |")
+    print("| --- | --- | --- | --- | --- | --- | --- |")
     for app, s in rows:
         print(
             f"| {app} | {len(s['method'])}/{s['want']} | {len(s['path'])}/{s['want']}"
-            f" | {len(s['wrong'])} | {len(s['unknown_printed'])}/{s['unknown']} | {len(s['noise'])} |"
+            f" | {len(s['wrong'])} | {len(s['unknown_printed'])}/{s['unknown']}"
+            f" | {len(s['unknown_partial'])}/{s['unknown']} | {len(s['noise'])} |"
         )
     print(
         f"| TOTAL | {total['method']}/{total['want']} | {total['path']}/{total['want']}"
-        f" | {total['wrong']} | {total['unknown_printed']}/{total['unknown']} | {total['noise']} |"
+        f" | {total['wrong']} | {total['unknown_printed']}/{total['unknown']}"
+        f" | {total['unknown_partial']}/{total['unknown']} | {total['noise']} |"
     )
 
 

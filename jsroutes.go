@@ -13,7 +13,10 @@
 // assumptions about a particular application. A name stands for a value
 // only when it is bound once and nothing can reassign it. Anything that
 // cannot be determined is left out: a route is reported only when the
-// code shows it, since a wrong route sends follow-up work nowhere.
+// code shows it, since a wrong route sends follow-up work nowhere. The one
+// exception is a base the code reads only at run time - from window, from
+// the page, from configuration - in front of a path it shows: such a
+// route is reported apart, as what follows the base (Result.Partial).
 package jsroutes
 
 import (
@@ -97,9 +100,17 @@ var hasScheme = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*:`)
 // each substitution, that went into a built route everywhere it appears,
 // a client's base included: part of a route, not a route of its own,
 // although a scan of literals alone would report it as one.
+//
+// Partial holds the routes the scripts send behind a base whose value is
+// read only at run time - window.API_URL + "/tasks", a client created with
+// a base from run-time configuration. Their Path is what follows the base,
+// starting with a slash; the base is unknown, so Path is no address on the
+// page's origin and is never in Routes. Each is sent with a method the code
+// shows, and none is the end of a route in Routes with the same method.
 type Result struct {
 	Routes    []Route
 	Fragments []string
+	Partial   []Route
 }
 
 // Resolve returns the routes the scripts build. resolve maps an import to
@@ -430,6 +441,7 @@ type seen struct {
 
 // scan holds the state of one pass over every concatenation in the files.
 type scan struct {
+	partials             int                        // entries of found behind a base read at run time
 	baseExprs            map[*file]map[int][]string // where clients' bases are written as expressions
 	r                    *resolver
 	found                map[routeKey]*seen
@@ -534,13 +546,20 @@ func (sc *scan) bare(f *file) {
 	}
 }
 
-// add records a route once and returns its entry, or nil after MaxRoutes.
+// add records a route once and returns its entry, or nil after MaxRoutes
+// of its kind: routes, and those behind a base read at run time.
 func (sc *scan) add(f *file, path, method string) *seen {
 	k := routeKey{path, method}
 	e, ok := sc.found[k]
 	if !ok {
-		if len(sc.found) >= MaxRoutes {
+		// routes behind a base read at run time are counted apart, so that
+		// a flood of them never crowds out a route whose base is known
+		partial := strings.HasPrefix(path, runtimeBase)
+		if partial && sc.partials >= MaxRoutes || !partial && len(sc.found)-sc.partials >= MaxRoutes {
 			return nil
+		}
+		if partial {
+			sc.partials++
 		}
 		e = &seen{from: f.key}
 		sc.found[k] = e
@@ -581,6 +600,7 @@ func (sc *scan) at(f *file, i int) int {
 		countLiterals(nodes, sc.standalone)
 		return i + 1
 	}
+	base = r.runtimeBased(u, f, i, end, sink && nodes != nil, base)
 	if sink && base == nil && nodes != nil && (r.unread(f, i) || r.ownBaseUnread(u, f, i, end)) {
 		// sent through a client set up in a form this package does not read:
 		// its base is unknown, and the route without it would be wrong
@@ -605,7 +625,7 @@ func (sc *scan) at(f *file, i int) int {
 		}
 		return max(end, i+1)
 	}
-	vals, used := r.values(f, u, i, nodes, client, base)
+	vals, used := r.sentValues(f, u, i, nodes, client, base, sink)
 	if next, ok := sc.noRoute(f, u, i, end, nodes, vals, sink, base != nil); ok {
 		return next
 	}
@@ -620,16 +640,18 @@ func (sc *scan) at(f *file, i int) int {
 		return i + 1 // no route: its tokens are read in turn
 	}
 	sc.base(u, nodes, i)
-	sc.countKept(nodes, used)
+	sc.countKept(nodes, used, vals)
 	sc.nested(f, i, end)
 	return max(end, i+1)
 }
 
 // countKept counts the literals of a value kept as a route: a value sent
 // as written stands for itself, and the pieces of one built - of names,
-// or of unknown parts it is sent with - are pieces of it.
-func (sc *scan) countKept(nodes []node, used int) {
-	if used == 0 && len(nodes) == 1 {
+// or of unknown parts it is sent with - are pieces of it. A route behind a
+// base read at run time is no address its pieces are part of: a path
+// written whole in it is still printed as one.
+func (sc *scan) countKept(nodes []node, used int, vals []string) {
+	if used == 0 && len(nodes) == 1 || slices.ContainsFunc(vals, func(v string) bool { return strings.HasPrefix(v, runtimeBase) }) {
 		countLiterals(nodes, sc.standalone)
 		return
 	}
@@ -1124,9 +1146,17 @@ func (sc *scan) result() Result {
 	var res Result
 	standalone := sc.usedBases()
 	kept := map[string]bool{} // paths kept with a method
-	var routes []Route
+	var routes, partial []Route
 	for _, k := range sc.order {
 		e := sc.found[k]
+		if rest, ok := strings.CutPrefix(k.path, runtimeBase); ok {
+			// behind a base read at run time: only what is sent, which has a
+			// method - a value merely assigned is no request
+			if k.method != "" {
+				partial = append(partial, Route{Path: rest, Method: k.method, From: e.from, Query: e.query.sorted(), Body: e.body.sorted()})
+			}
+			continue
+		}
 		if !e.sent && len(e.defs)+len(e.bases) > 0 && allBases(e.defs, sc.bases) && sc.allUsed(e.bases) {
 			continue
 		}
@@ -1143,6 +1173,7 @@ func (sc *scan) result() Result {
 		}
 		res.Routes = append(res.Routes, rt)
 	}
+	res.Partial = known(partial, res.Routes)
 	bases := map[memoKey]bool{}
 	for k := range sc.bases {
 		bases[sc.r.definition(k)] = true
@@ -1164,6 +1195,76 @@ func (sc *scan) result() Result {
 	}
 	sort.Strings(res.Fragments)
 	return res
+}
+
+// sentValues is values, without those behind a base read at run time
+// where the request is sent by a call not known to send requests -
+// x.get(key) of a cache, a form, a store: such a value is no route of it.
+func (r *resolver) sentValues(f *file, u *unit, i int, nodes []node, client string, base []string, sink bool) ([]string, int) {
+	vals, used := r.values(f, u, i, nodes, client, base)
+	if sink && !r.knownSender(f, i) {
+		vals = settled(vals)
+	}
+	return vals, used
+}
+
+// runtimeBased returns base, or, for a request sent through a client whose
+// base is read at run time and given none here, that base.
+func (r *resolver) runtimeBased(u *unit, f *file, i, end int, sink bool, base []string) []string {
+	if sink && base == nil && r.runtimeClient(u, f, i, end) {
+		return runtimeBases
+	}
+	return base
+}
+
+// settled returns vals without those behind a base read at run time, or
+// nil if none is left.
+func settled(vals []string) []string {
+	var out []string
+	for _, v := range vals {
+		if !strings.HasPrefix(v, runtimeBase) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// known drops the partial routes a route of routes with the same method
+// ends with: the same request, its base read where the code shows it.
+// The partial paths are indexed and each route's ends looked up in place,
+// at every slash, so the check is linear in the length of the routes and
+// copies none of them.
+func known(partial, routes []Route) []Route {
+	if len(partial) == 0 {
+		return nil
+	}
+	paths := map[string]map[string]bool{} // by method
+	for _, p := range partial {
+		if paths[p.Method] == nil {
+			paths[p.Method] = map[string]bool{}
+		}
+		paths[p.Method][p.Path] = false
+	}
+	for _, rt := range routes {
+		m := paths[rt.Method]
+		if m == nil {
+			continue
+		}
+		for i := range len(rt.Path) {
+			if rt.Path[i] == '/' {
+				if _, ok := m[rt.Path[i:]]; ok {
+					m[rt.Path[i:]] = true
+				}
+			}
+		}
+	}
+	var out []Route
+	for _, p := range partial {
+		if !paths[p.Method][p.Path] {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // collections returns the paths that routes address an item of: a path
@@ -1390,6 +1491,12 @@ const maxRoute = 4096
 var scopedPackage = regexp.MustCompile(`^@[a-z0-9~-][a-z0-9._~-]*/[a-z0-9._~-]+(/|$)`)
 
 func shape(value string) string {
+	if rest, ok := strings.CutPrefix(value, runtimeBase); ok {
+		return partialShape(rest)
+	}
+	// a base read at run time after something else is an unknown part:
+	// cb in "/login?next=" + cb
+	value = strings.ReplaceAll(value, runtimeBase, unknown)
 	if len(value) > maxRoute {
 		return "" // no address is this long: a blob or a bundle's text
 	}
@@ -1443,6 +1550,24 @@ func shape(value string) string {
 		p += "/"
 	}
 	return host + p
+}
+
+// partialShape normalizes what follows a base read at run time to a path,
+// root-relative. It must be a route of its own on the base's origin: shape
+// refuses one that holds the page's host, and makes another base read at
+// run time in it an unknown part.
+func partialShape(rest string) string {
+	if schemeOrHost.MatchString(rest) {
+		return "" // a host after the base
+	}
+	if !strings.HasPrefix(rest, "/") {
+		rest = "/" + rest // base + "api/users": a base that ends in a slash
+	}
+	p := shape(rest)
+	if p == "" {
+		return ""
+	}
+	return runtimeBase + p
 }
 
 // plainValue drops the query and fragment, which are not part of the path

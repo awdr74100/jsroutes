@@ -90,13 +90,38 @@ $ jsroutes -u http://localhost:8080 -jsonl
 
 - `{x}` stands for a part of the path that varies — an ID, a slug. Replace
   it with a real value before sending requests.
-- `kind` is `built` for a route read from code that sends or builds it, and
-  `literal` for a path that is only written in the code. `-built` keeps
-  only the first.
+- `kind` is `built` for a route read from code that sends or builds it,
+  `partial` for one sent behind a base the code reads only at run time
+  (below), and `literal` for a path that is only written in the code.
+  `-built` keeps the first two.
 - Each route is printed once, however many pages call it; with `-jsonl`,
   `source` and `page` name the first place it was found.
 - With `-f` and no `-base`, routes are paths rather than full URLs, and
   `source` is a `file://` URL.
+
+A route the code sends behind a base it reads only at run time - from
+`window`, the page or a configuration file - is printed with `{base}` in
+front of what the code does show:
+
+```js
+const api = axios.create({ baseURL: window.API_URL });
+api.delete(`/tasks/${id}`);
+```
+
+```console
+$ jsroutes -f app.js
+DELETE {base}/tasks/{x}
+/tasks/{x}
+```
+
+**A line starting with `{base}` is not a URL.** `{base}` stands for
+whatever the page puts in front of the path when it runs - an origin, a
+prefix such as `/api/v1`, or both; find it in the page (its config, its
+`<base href>`, the requests it makes) before sending anything. Such a
+route is printed only when the code sends it and shows its method, and
+not when a route whose base is known already ends with it. In JSON Lines
+its `kind` is `partial` and its `url` starts with `{base}`. A path the
+code writes whole is still printed as a literal beside it.
 
 The exit status is 0 when every input was read, 1 when one could not be
 (the run carries on with the rest) or `-o` could not be written, 2 for a
@@ -174,11 +199,19 @@ Headers you give are only ever sent to the page's own site.
   classes compiled for older browsers - or as an object of methods, and
   helpers that build a URL from their arguments.
 
-When a value could be more than one thing, or a base is set where the code
-does not show it - from run-time configuration, say - jsroutes leaves the
-route out rather than guess: a wrong endpoint wastes more time than a
-missing one. The path is still printed as a literal if the code writes it
-whole.
+When a value could be more than one thing, jsroutes leaves the route out
+rather than guess: a wrong endpoint wastes more time than a missing one.
+A base the code reads only at run time is not guessed either: the route
+is printed with `{base}` in its place, where the code clearly puts a base
+in front of a path - a client created with a base it cannot read, or a
+value it cannot read joined to a path that starts with `/` or with a word
+and `/` - and sends it with something known to send requests: `fetch`,
+`XMLHttpRequest`, a call given the request's method, a client a factory
+made, an HTTP library's global. Where more than the base is unknown - an
+interceptor that rewrites a request's URL or method, a word joined to a
+value (`size + "px"`), a `get` of an object that may be a cache, a form
+or a client handed in from outside - the route is left out, and its path
+is still printed as a literal if the code writes it whole.
 
 ## How well it works
 
@@ -190,11 +223,12 @@ written independently of jsroutes:
 | [`realworld`](bench/realworld) | 15 front ends of one app (React, Next.js, Angular with and without SSR, Vue 2 & 3, Svelte, TanStack Start, React Router 7 & 8, Nuxt 3, SolidStart, Qwik, Astro), truth from their source | 57 / 122 paths | **122 / 122 paths, 192 / 194 with the right method**, 5 routes not in the API |
 | [`wrappers`](bench/wrappers) | 11 open-source front ends whose API client is a class or an object of their own, truth from their source | — | **124 / 216 with the right method, 0 printed with a wrong base** |
 | [`clients`](bench/clients) | one module per HTTP client library, built with Vite 8 and webpack 5 | — | **36–37 / 38 with the right method** |
-| [`apps`](bench/apps) | 19 open-source apps in Docker, read from their live page, truth from their own OpenAPI documents | 1197 / 2882 paths | **1532 / 2882 paths, 936 / 3803 routes with the right method** |
+| [`apps`](bench/apps) | 19 open-source apps in Docker, read from their live page, truth from their own OpenAPI documents | 1197 / 2882 paths | **1536 / 2882 paths, 1013 / 3803 routes with the right method** |
 
 The `apps` numbers are a lower bound: a front end rarely calls every
-endpoint its server has, and some apps learn their API base only at run
-time.
+endpoint its server has. Some apps learn their API base only at run time;
+their routes are printed as partial (`{base}/...`) and matched by what
+follows the base.
 
 **Speed.** A page's scripts are fetched in parallel — each host's rate
 limit still holds — and parsed in parallel on every CPU core, in time
@@ -225,6 +259,9 @@ for _, r := range res.Routes {
 	fmt.Println(r.Method, r.Path, r.Body) // DELETE /api/v2/users/{x} []
 }
 ```
+
+Routes sent behind a base read only at run time are in `res.Partial`, with
+`Path` the part after the base; they are never in `res.Routes`.
 
 See the [package documentation](https://pkg.go.dev/github.com/awdr74100/jsroutes).
 Until 1.0, minor releases may change the API.

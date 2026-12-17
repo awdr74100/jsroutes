@@ -19,7 +19,7 @@ import (
 type record struct {
 	URL    string   `json:"url"`
 	Method string   `json:"method,omitempty"`
-	Kind   string   `json:"kind"`   // built or literal
+	Kind   string   `json:"kind"`   // built, partial or literal
 	Source string   `json:"source"` // script the route was found in
 	Page   string   `json:"page,omitempty"`
 	Query  []string `json:"query,omitempty"` // query parameter names
@@ -42,6 +42,10 @@ func report(ctx context.Context, scripts []jsroutes.Script, base *url.URL, page 
 	for _, r := range res.Routes {
 		out = append(out, record{URL: address(base, r.Path), Method: r.Method, Kind: "built", Source: r.From, Page: page, Query: r.Query, Body: r.Body})
 	}
+	for _, r := range res.Partial {
+		// behind a base read at run time: no address to resolve against
+		out = append(out, record{URL: partialMark + r.Path, Method: r.Method, Kind: "partial", Source: r.From, Page: page, Query: r.Query, Body: r.Body})
+	}
 	if !literals {
 		return out
 	}
@@ -58,6 +62,10 @@ func report(ctx context.Context, scripts []jsroutes.Script, base *url.URL, page 
 	}
 	return out
 }
+
+// partialMark stands for the base of a partial route, which the code reads
+// only at run time.
+const partialMark = "{base}"
 
 // address resolves p against base. With no base, p is returned as is.
 func address(base *url.URL, p string) string {

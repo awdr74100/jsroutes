@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +28,28 @@ var scaleInputs = map[string]func(n int) string{
 		// classes of one name, each in its own block and made there
 		return seqN(n, func(i int) string {
 			return fmt.Sprintf("{class S{constructor(h){this.h=h}l(){return this.h.get('/i%d')}}const a=axios.create({baseURL:'/a'});new S(a).l()}", i)
+		})
+	},
+	"runtime-bases": func(n int) string {
+		// bases read at run time in every form, each sent often: a global, a
+		// template, a client, and the same requests with a base known
+		return "const a=axios.create({baseURL:window.X}),k=axios.create({baseURL:'/api'});" + seqN(n, func(i int) string {
+			return fmt.Sprintf("fetch(window.B+'/x%d/'+id);fetch(`${cfg.u}/y%d/${id}`);a.get('/z%d');k.get('/z%d');a.post(window.C+'/w%d');", i, i, i, i, i)
+		})
+	},
+	"partial-ends": func(n int) string {
+		// routes of many segments, and partial routes the end of each
+		segs := seqN(40, func(j int) string { return fmt.Sprintf("/s%d", j) })
+		return seqN(n, func(i int) string {
+			return fmt.Sprintf("fetch('/api/r%d%s');fetch(window.B+'/r%d%s');", i, segs, i, segs[len(segs)/2:])
+		})
+	},
+	"partial-long-ends": func(n int) string {
+		// routes as long as a route may be, each with a slash in every few
+		// bytes, beside a partial route: each end is looked up, never copied
+		segs := seqN(800, func(j int) string { return "/s" + strconv.Itoa(j%10) })
+		return seqN(n, func(i int) string {
+			return fmt.Sprintf("fetch('/r%d%s');", i, segs) + "fetch(window.B+'/q/w');"
 		})
 	},
 	"made-clients": func(n int) string {

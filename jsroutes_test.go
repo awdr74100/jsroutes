@@ -140,7 +140,8 @@ func TestResolve(t *testing.T) {
 		{"another value or a default", []string{`a.js: const b=cfg.x||"/api";fetch(b+"/x/y")`}, nil},
 		{"both sides of a condition", []string{`a.js: const b=p?"/api":"http://localhost:3000/api";fetch(b+"/x/y")`}, []string{"GET /api/x/y", "GET http://localhost:3000/api/x/y"}},
 		{"a host and then a path", []string{`a.js: const p="/v1";fetch(location.origin+p+"/users")`}, []string{"GET /v1/users"}},
-		{"a host and two slashes is a host", []string{`a.js: const p="/v1";fetch(proto+"//"+host+p+"/users")`}, []string{"GET /v1/users"}},
+		// a host read at run time: the route is partial (TestResolve_Partial)
+		{"a host and two slashes is a host", []string{`a.js: const p="/v1";fetch(proto+"//"+host+p+"/users")`}, nil},
 		{"concat, as a compiler writes a template", []string{`a.js: var r="/api";x.get("".concat(r,"/tags"))`}, []string{"GET /api/tags"}},
 		{"concat alone, given to a call", []string{`a.js: var i={e:"/api"};var n=Object(d.a)("".concat(i.e,"/tags"),O.a)`}, []string{"/api/tags"}},
 		{"a name's concat", []string{`a.js: var r="/api";x.get(r.concat("/tags/",id))`}, []string{"GET /api/tags/{x}"}},
@@ -461,6 +462,9 @@ func FuzzResolve(f *testing.F) {
 		`class S{constructor(h){this.h=h}l(){return this.h.get("/a/b")}}function poll(h){new S(h).l();setTimeout(poll,5,h)}`,
 		`class S{constructor(h){this.h=h}l(){return this.h.get("/a/b")}}const p={install(a,h){a.use(p,h);a.s=new S(h)}}`,
 		`class S{constructor(h){this.h=h}l(){return this.h.get("/a/b")}}function F0(p){app.$s=new S(p)}function F1(q){reg(F0,q);reg(F0,q)}function F2(q){reg(F1,q);reg(F1,q)}reg(F2,1)`,
+		// bases read at run time
+		`const a=axios.create({baseURL:window.X});a.get("/t/"+id);fetch(window.B+"api/x/"+y,{method:"PUT"})`,
+		"fetch(`${cfg.u}/m/${n}?q=1`);const b=document.baseURI;fetch(b+\"/x\"+b+\"/y\")",
 	} {
 		f.Add(s)
 	}
@@ -469,8 +473,14 @@ func FuzzResolve(f *testing.F) {
 		defer cancel()
 		res := Resolve(ctx, []Script{{URL: site + "a.js", Source: src}, {URL: site + "x.js", Source: src}}, join)
 		for _, r := range res.Routes {
-			if r.Path == "" || strings.Contains(r.Path, unknown) || slices.Contains(strings.Split(r.Path, "/"), "..") || len(res.Routes) > MaxRoutes {
+			if r.Path == "" || strings.Contains(r.Path, unknown) || strings.Contains(r.Path, runtimeBase) || slices.Contains(strings.Split(r.Path, "/"), "..") || len(res.Routes) > MaxRoutes {
 				t.Fatalf("route %q", r.Path)
+			}
+		}
+		for _, r := range res.Partial {
+			if !strings.HasPrefix(r.Path, "/") || strings.HasPrefix(r.Path, "//") || r.Method == "" || strings.ContainsAny(r.Path, unknown+runtimeBase+pageHost) ||
+				slices.Contains(strings.Split(r.Path, "/"), "..") || len(res.Partial) > MaxRoutes {
+				t.Fatalf("partial route %q %q", r.Method, r.Path)
 			}
 		}
 	})
