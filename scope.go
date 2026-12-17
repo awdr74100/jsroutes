@@ -627,7 +627,8 @@ func picks(f *file) {
 }
 
 // boundIn reports whether the token at j, in a parameter list or a
-// pattern, is a name it binds: not a member, and not a key before a colon.
+// pattern, is a name it binds: not a member, not the object of a member
+// written, and not a key before a colon.
 func boundIn(f *file, j int) bool {
 	t := f.ts[j]
 	if t.k != kID || notNames[t.v] {
@@ -637,7 +638,9 @@ func boundIn(f *file, j int) bool {
 	if prev.p(".") || prev.p("?.") {
 		return false
 	}
-	return !f.at(j + 1).p(":")
+	next := f.at(j + 1)
+	// o.k, o?.k, o[k]: a member the pattern writes, not a name it binds
+	return !next.p(":") && !next.p(".") && !next.p("?.") && !next.p("[")
 }
 
 // assignsValue reports whether name = at i assigns the value that
@@ -843,7 +846,8 @@ func escapeAt(f *file, i int) {
 		return
 	}
 	switch {
-	case len(path) > 0 && memberWritten(f, i):
+	case len(path) > 0 && (memberWritten(f, i) || inPattern(f, i)):
+		// o.k = v, and [o.k] = v, ({a: o.k} = v): a member written
 		u.changed(t.v, imp, isImport, path, known)
 	case len(path) == 1 && f.at(end).p("(") && obj && thisless(f, u.tally.value[t.v], path[0]):
 		// a function it holds that cannot change it through this
