@@ -153,6 +153,8 @@ func TestResolve_PrefixedURL(t *testing.T) {
 		{"text in front, in a template", "function Y(e){e.url=`/api/v3${e.url}`;return fetch(e.url,{method:e.method})} Y({url:\"/series/import\",method:\"POST\"})", nil},
 		{"a path written", `const K="/api/v3";function Y(o){o.path=K+o.path;return fetch(o.path,{method:o.method})} Y({path:"/series/import",method:"PUT"})`, nil},
 		{"a path written on a copy", `const K="/api/v3";function Y(o){const a={...o};a.path=K+a.path;return fetch(a.path,{method:a.method})} Y({path:"/series/import",method:"PUT"})`, nil},
+		{"a nested function called at once with the copy", `const K="/api/v3";function Y(e){const a={...e};(function(x){x.url=K+x.url}(a));return $.ajax(a)} Y({url:"/series/import",method:"POST"})`, nil},
+		{"a nested function called at once reads it with a base", `const K="/api/v3";function Y(e){return (function(x){return fetch(K+x.url,{method:x.method})})(e)} Y({url:"/series/import",method:"POST"})`, nil},
 		{"a copy read with a base in front", `const K="/api/v3";function Y(e){const a={...e};return fetch(K+a.url,{method:a.method})} Y({url:"/series/import",method:"POST"})`, nil},
 		// near misses: the url is sent as it was given, or only added to
 		{"a copy sent as it was", `function Y(e){const a={...e};return fetch(a.url,{method:a.method})} Y({url:"/series/import",method:"POST"})`, []string{"POST /series/import"}},
@@ -166,6 +168,11 @@ func TestResolve_PrefixedURL(t *testing.T) {
 		{"a nested function's own parameter written", `const K="/api/v3";function Y(e){(function(e){e.url=K+e.url})(o);return fetch(e.url,{method:e.method})} Y({url:"/series/import",method:"POST"})`, []string{"POST /series/import"}},
 		{"a member of another object written", `const K="/api/v3",o={e:{}};function Y(e){o.e.url=K+e.url;return fetch(e.url,{method:e.method})} Y({url:"/series/import",method:"POST"})`, []string{"POST /series/import"}},
 		{"another function puts a base in front", `const K="/api/v3";function Z(o){o.url=K+o.url;return fetch(o.url)} function Y(e){const a={...e};return fetch(a.url,{method:a.method})} Y({url:"/series/import",method:"POST"})`, []string{"POST /series/import"}},
+		{"a local object written, the object not sent", `const K="/api";function Y(e){const b={url:"/local"};b.url=K+b.url;log(b)} Y({url:"/items/search",method:"POST"})`, []string{"POST /items/search"}},
+		{"a copy of another parameter written", `const K="/api";function Y(e,o){const c={...o};c.url=K+c.url;log(c,e)} Y({url:"/items/search",method:"POST"},q)`, []string{"POST /items/search"}},
+		{"a module-level object written", `const K="/api",m={url:"/m"};function Y(e){m.url=K+m.url;log(e)} Y({url:"/items/search",method:"POST"})`, []string{"POST /items/search"}},
+		{"a nested function's own local written", `const K="/api";function Y(e){(function(){const b={url:"/n"};b.url=K+b.url;log(b)})();log(e)} Y({url:"/items/search",method:"POST"})`, []string{"POST /items/search"}},
+		{"a nested function called with something else", `const K="/api";function Y(e){(function(x){x.url=K+x.url})(z);log(e)} Y({url:"/items/search",method:"POST"})`, []string{"POST /items/search"}},
 		{"a function the scripts do not define", `foo({url:"/series/import",method:"POST"})`, []string{"POST /series/import"}},
 		{"the parameter read with its base", `const K="/api/v3";function Y(e){return fetch(K+e.url,{method:e.method})} Y({url:"/series/import",method:"POST"})`, []string{"POST /api/v3/series/import"}},
 	} {

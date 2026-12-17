@@ -42,7 +42,7 @@ var scaleInputs = map[string]func(n int) string{
 		// the object, on a copy, in a nested function - with a body as long
 		// as the input and called as often: its body is read once per key,
 		// not once per call
-		body := seqN(n, func(j int) string { return fmt.Sprintf("x%d=e.url+%d;", j, j) })
+		body := seqN(n, func(j int) string { return fmt.Sprintf("x%d=e.url+%d;const c%d={...e};", j, j, j) })
 		return "function Y(e){" + body + "const a={...e};a.url=K+a.url;(function(x){x.path=K+x.path})(a);return fetch(K+a.url,{method:a.method})}" +
 			seqN(n, func(j int) string {
 				return fmt.Sprintf("Y({url:'/u%d',method:'POST'});Y({path:`/p%d`,method:'PUT'});", j, j)

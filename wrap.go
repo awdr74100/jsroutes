@@ -1736,7 +1736,7 @@ func (r *resolver) fill(fns map[fnKey]*fn, g *fn, in given, emit func(*file, int
 	for _, key := range [...]string{"url", "path"} {
 		// the body puts a base in front of a parameter's url before it
 		// sends it, as it reassigns a parameter: the call does not fix it
-		for _, p := range r.prefixes(g, key).params {
+		for _, p := range r.prefixes(g, key) {
 			if _, given := env[p+"."+key]; given {
 				env[p+"."+key] = []string{unknownParam}
 			}

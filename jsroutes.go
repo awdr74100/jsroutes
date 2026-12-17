@@ -2209,9 +2209,13 @@ func (r *resolver) handedTo(f *file, i int, sink bool) int {
 
 // toPrefixer reports whether the value at i, under the key url or path
 // of an object literal, is handed to a function defined in the scripts
-// that writes something in front of an object's member of that key:
-// o.url = base + o.url. The function's own reading does not follow every
-// such write, and the object read as a request would lose the base.
+// that puts something in front of that member of the object it is given
+// - on the parameter that receives it, on a copy of it, or in a function
+// it hands either to as it is called: p.url = base + p.url, or base +
+// c.url read. The
+// function's own reading does not follow every such write, and the
+// object read as a request would lose the base. A write on any other
+// object says nothing of this one.
 func (r *resolver) toPrefixer(fns map[fnKey]*fn, f *file, i int) bool {
 	key := f.at(i - 2)
 	if !key.id("url") && !key.id("path") {
@@ -2226,117 +2230,174 @@ func (r *resolver) toPrefixer(fns map[fnKey]*fn, f *file, i int) bool {
 		return false
 	}
 	g := r.calledAt(fns, f, call+1)
-	return g != nil && r.prefixes(g, key.v).any
-}
-
-// prefixed is where a function puts something in front of an object's
-// member before it is sent.
-type prefixed struct {
-	any    bool     // on any object, in its body or a function nested in it
-	params []string // on its own parameters: p.url = base + p.url
+	if g == nil {
+		return false
+	}
+	k := argIndex(f, call, open)
+	if k >= len(g.params) || g.params[k] == "" {
+		return false
+	}
+	return r.prefixIndexOf(g.u.f).prefixed(boundName{g.u, g.params[k]}, key.v)
 }
 
 // prefixIndex is where a file puts something in front of an object's url
-// or path, read in one pass: the positions, in order, and the parameters
-// of each function written so.
+// or path, read in one pass and kept by binding, so that a function is
+// asked about in time that does not grow with its body.
 type prefixIndex struct {
-	at     map[string][]int              // by key
-	params map[*unit]map[string][]string // by function, then key
+	partial bool                          // not read to the end: every binding is taken to be written so
+	written map[string]map[boundName]bool // by key: o.key = base + o.key
+	read    map[string]map[boundName]bool // by key: base + c.key, c a copy
+	derived map[boundName][]boundName     // what takes an object's member as it is: its copies, and the parameters of functions called with it at once
 }
 
-// prefixes reads where g's body, functions nested in it included, puts
-// something in front of an object's member key:
-//
-//   - o.key = base + o.key, or a template with something before ${o.key};
-//   - base + c.key, where c is a copy of a parameter (c = {...p}): the
-//     function's own reading follows the parameter, not its copy.
-//
-// Appending (o.url += q, o.url = o.url + q) keeps the base. The file is
-// read once, whatever the number of functions and how deep they nest.
-func (r *resolver) prefixes(g *fn, key string) prefixed {
-	idx := r.prefixIndexOf(g.u.f)
-	at := idx.at[key]
-	k, _ := slices.BinarySearch(at, g.u.lo)
-	var v prefixed
-	v.any = k < len(at) && at[k] < g.u.hi
-	for _, p := range idx.params[g.u][key] {
-		if slices.Contains(g.params, p) {
-			v.params = append(v.params, p)
+// maxDerived bounds how far a copy of a copy, or a function called with
+// a copy, is followed.
+const maxDerived = 4
+
+// prefixed reports whether something is put in front of the member key of
+// b, or of a copy of b or a parameter given b as it is called.
+func (idx *prefixIndex) prefixed(b boundName, key string) bool {
+	if idx.partial {
+		return true
+	}
+	seen := []boundName{b}
+	for n := 0; n < len(seen) && n < maxDerived*maxDerived; n++ {
+		c := seen[n]
+		if idx.written[key][c] || idx.read[key][c] {
+			return true
+		}
+		for _, d := range idx.derived[c] {
+			if len(seen) >= maxDerived*maxDerived {
+				break // a name copied many times: each is looked at, never all
+			}
+			if !slices.Contains(seen, d) {
+				seen = append(seen, d)
+			}
 		}
 	}
-	return v
+	return false
+}
+
+// prefixes returns the parameters of g that g puts something in front
+// of the member key of: p.url = base + p.url, on the parameter itself.
+// Appending (p.url += q, p.url = p.url + q) keeps the base.
+func (r *resolver) prefixes(g *fn, key string) []string {
+	idx := r.prefixIndexOf(g.u.f)
+	var out []string
+	for _, p := range g.params {
+		if p != "" && (idx.partial || idx.written[key][boundName{g.u, p}]) && !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func (r *resolver) prefixIndexOf(f *file) *prefixIndex {
 	if idx, ok := r.prefixIdx[f]; ok {
 		return idx
 	}
-	idx := &prefixIndex{at: map[string][]int{}, params: map[*unit]map[string][]string{}}
+	idx := &prefixIndex{
+		written: map[string]map[boundName]bool{"url": {}, "path": {}},
+		read:    map[string]map[boundName]bool{"url": {}, "path": {}},
+		derived: map[boundName][]boundName{},
+	}
 	if r.prefixIdx == nil {
 		r.prefixIdx = map[*file]*prefixIndex{}
 	}
 	r.prefixIdx[f] = idx
-	copies := map[boundName]bool{}
 	for j := 1; j+5 < len(f.ts); j++ {
 		if r.over() {
-			// not read to the end: what is left may put a base in front of
-			// any url, so every function is taken to
-			for _, key := range [...]string{"url", "path"} {
-				idx.at[key] = append(idx.at[key], j)
-			}
+			idx.partial = true // what is left may put a base in front of any url
 			break
 		}
 		if t := f.ts[j]; t.k == kID && !f.ts[j-1].p(".") {
-			idx.read(f, j, copies)
+			idx.read1(f, j)
 		}
 	}
 	return idx
 }
 
-// read reads the name at j: a copy of a parameter made (c = {...p}), an
-// object's url or path written with something in front (o.url = base +
-// o.url), or a copy's read after something (base + c.url).
-func (idx *prefixIndex) read(f *file, j int, copies map[boundName]bool) {
+// read1 reads the name at j: a copy made (c = {...o}), a function called
+// at once with names (function(x){...}(o)), an object's url or path
+// written with something in front (o.url = base + o.url), or read after
+// something (base + o.url). Which object it is says whether it counts:
+// a read of the parameter itself is the function's own reading.
+func (idx *prefixIndex) read1(f *file, j int) {
 	name, key := f.ts[j].v, f.ts[j+2].v
 	switch {
+	case name == "function":
+		idx.calledAtOnce(f, j)
 	case f.ts[j+1].p("=") && f.ts[j+2].p("{") && f.ts[j+3].p("...") && f.ts[j+4].k == kID && f.ts[j+5].p("}"):
-		if u := f.unitAt(j); paramOwner(u, f.ts[j+4].v) != nil {
-			copies[boundName{u.owner(name), name}] = true
-		}
+		u := f.unitAt(j)
+		c := boundName{u.owner(name), name}
+		src := boundName{u.owner(f.ts[j+4].v), f.ts[j+4].v}
+		idx.derived[src] = append(idx.derived[src], c)
 	case !f.ts[j+1].p(".") || !f.ts[j+2].id("url") && !f.ts[j+2].id("path"):
 	case f.ts[j+3].p("="):
 		if prefixedRead(f, j+4, exprEnd2(f, j+4, len(f.ts)), name, key) {
-			idx.at[key] = append(idx.at[key], j)
-			idx.param(paramOwner(f.unitAt(j), name), name, key)
+			idx.written[key][boundName{f.unitAt(j).owner(name), name}] = true
 		}
-	case f.ts[j-1].p("+") && copies[boundName{f.unitAt(j).owner(name), name}]:
-		idx.at[key] = append(idx.at[key], j)
+	case f.ts[j-1].p("+"):
+		idx.read[key][boundName{f.unitAt(j).owner(name), name}] = true
 	}
 }
 
-// param records that function o puts something in front of its
-// parameter's member key.
-func (idx *prefixIndex) param(o *unit, name, key string) {
-	if o == nil {
+// calledAtOnce reads function(x, y){...}(a, b), and the same wrapped in
+// parentheses: each parameter takes the name given in its place, which
+// is the same object.
+func (idx *prefixIndex) calledAtOnce(f *file, j int) {
+	p := j + 1
+	if f.at(p).k == kID {
+		p++ // a name of its own
+	}
+	if !f.at(p).p("(") {
 		return
 	}
-	m := idx.params[o]
-	if m == nil {
-		m = map[string][]string{}
-		idx.params[o] = m
+	shut := int(f.pair[p])
+	body := shut + 1
+	if shut <= p || !f.at(body).p("{") {
+		return
 	}
-	if !slices.Contains(m[key], name) {
-		m[key] = append(m[key], name)
+	end := int(f.pair[body])
+	call := end + 1
+	if f.at(call).p(")") && f.at(j-1).p("(") && int(f.pair[j-1]) == call {
+		call++ // (function(x){...})(a)
+	}
+	if end <= body || !f.at(call).p("(") {
+		return
+	}
+	params := simpleList(f, p, shut)
+	args := simpleList(f, call, int(f.pair[call]))
+	for n := range min(len(params), len(args)) {
+		if params[n] < 0 || args[n] < 0 {
+			continue
+		}
+		x, a := f.ts[params[n]].v, f.ts[args[n]].v
+		src := boundName{f.unitAt(args[n]).owner(a), a}
+		idx.derived[src] = append(idx.derived[src], boundName{f.unitAt(body + 1).owner(x), x})
 	}
 }
 
-// paramOwner returns the function whose parameter the name used in u is,
-// or nil where it is none.
-func paramOwner(u *unit, name string) *unit {
-	if o := u.owner(name); o != nil && o.fn && slices.Contains(o.params, name) {
-		return o
+// simpleList returns, for each item between the brackets at open and
+// shut, the position of the name it is, or -1 where it is anything else.
+func simpleList(f *file, open, shut int) []int {
+	var out []int
+	if shut <= open+1 {
+		return out
 	}
-	return nil
+	for k := open + 1; k < shut; {
+		e := exprEnd2(f, k, shut)
+		if e == k+1 && f.ts[k].k == kID {
+			out = append(out, k)
+		} else {
+			out = append(out, -1)
+		}
+		if e <= k {
+			break
+		}
+		k = e + 1
+	}
+	return out
 }
 
 // prefixedRead reports whether the expression at lo..hi reads obj.key
