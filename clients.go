@@ -23,6 +23,7 @@ var baseKeys = map[string]bool{"baseURL": true, "baseUrl": true, "prefixUrl": tr
 func (r *resolver) clientsOf(files []*file) map[string][]string {
 	out := map[string][]string{}
 	r.poisoned = map[string]bool{}
+	r.runtime, r.tainted = map[string]bool{}, map[string]bool{}
 	parents := map[string]string{}
 	for _, f := range files {
 		for i := range len(f.ts) {
@@ -39,6 +40,10 @@ func (r *resolver) clientsOf(files []*file) map[string][]string {
 			switch {
 			case r.poisoned[parent]:
 				r.poisoned[child] = true
+				// made from a client whose base is read at run time, with
+				// no base of its own: its base is that one
+				r.runtime[child] = r.runtime[child] || r.runtime[parent]
+				r.tainted[child] = r.tainted[child] || r.tainted[parent]
 			case out[child] == nil && out[parent] != nil:
 				out[child] = out[parent]
 				r.written[child] = r.written[parent]
@@ -51,6 +56,96 @@ func (r *resolver) clientsOf(files []*file) map[string][]string {
 		delete(out, key)
 	}
 	return out
+}
+
+// runtimeClient reports whether the request at i goes through a client
+// whose base is set, under a base key, to a value read at run time - its
+// own options' baseURL, x.create({baseURL}) where it is made and used, or
+// a client set up that way - and through nothing that could change more
+// than the base: no interceptor that sets the base, the url or the
+// method, none on a field, and no rewriting of the scripts' requests not
+// read. Such a request goes to that base and its path.
+func (r *resolver) runtimeClient(u *unit, f *file, i, end int) bool {
+	if r.rewriteUnknown && serviceRequest(f, i) {
+		return false
+	}
+	if own, found := r.optionBase(u, f, i, end); found {
+		return own == nil
+	}
+	if base, found := r.madeAt(f.unitAt(i), f, i); found {
+		if base != nil {
+			return false
+		}
+		key, derived := r.madeFrom(f, i)
+		return !derived || r.runtimeOnly(key)
+	}
+	names, at := clientAt(f, i)
+	if len(names) == 0 {
+		return false
+	}
+	if names[0] == "this" && len(names) == 2 {
+		if c := f.top.classAt(at); c != nil && c.hooked[names[1]] {
+			return false // a field's interceptor: what it does is not read
+		}
+	}
+	return r.runtimeOnly(r.clientKeyOf(f.unitAt(at), names, at))
+}
+
+// knownSender reports whether the request at i is sent by something known
+// to send requests: fetch, XMLHttpRequest, EventSource and the like, a call
+// given the request's method, or a verb method - get, post - of a client
+// the scripts make with a factory (x.create, new C({baseURL})) or of a
+// library's own global (axios.get). A verb method of anything else - a
+// cache's get, a form's, a store's, a translation service's, a client
+// handed in from outside - stores data as often as it sends it.
+func (r *resolver) knownSender(f *file, i int) bool {
+	switch prev := f.at(i - 1); {
+	case prev.p("(") && f.at(i-2).k == kID && methods[f.at(i-2).v] != "" && (f.at(i-3).p(".") || f.at(i-3).p("?.")):
+	case prev.p(":") && f.at(i-2).id("url"):
+		e := int(f.encl[i])
+		if e < 0 || !f.ts[e].p("{") || keyedMethod(f, e) != "" || verbCalled(f, e-1) == "" {
+			return true // {url, method}, or one handed to a call that is not a verb
+		}
+	default:
+		return true
+	}
+	if _, made := r.madeAt(f.unitAt(i), f, i); made {
+		return true // x.create({...}).get(path)
+	}
+	names, at := clientAt(f, i)
+	if len(names) == 0 {
+		return false
+	}
+	if key := r.clientKeyOf(f.unitAt(at), names, at); r.clients[key] != nil || r.poisoned[key] {
+		return true
+	}
+	return len(names) == 1 && libraryClients[names[0]] && f.unitAt(at).owner(names[0]) == nil
+}
+
+// libraryClients are the globals HTTP client libraries put on the page,
+// whose verb methods send requests.
+var libraryClients = map[string]bool{"axios": true, "ky": true, "superagent": true, "$": true, "jQuery": true}
+
+// runtimeOnly reports whether the client of key has a base read at run
+// time and nothing else unknown.
+func (r *resolver) runtimeOnly(key string) bool {
+	return r.runtime[key] && !r.tainted[key]
+}
+
+// madeFrom returns the key of the client x of x.create(options).get(path)
+// at i, and true, when the options name no base: the instance has x's.
+func (r *resolver) madeFrom(f *file, i int) (string, bool) {
+	k := int(f.pair[i-4])
+	if f.at(k+1).p("{") && f.closing(k+1) == i-5 {
+		if _, _, found := r.objectBase(f.unitAt(i), f, k+1); found {
+			return "", false
+		}
+	}
+	names, start := pathBefore(f, k-3)
+	if names == nil {
+		return "", false
+	}
+	return r.receiver(f.unitAt(i), names, start), true
 }
 
 // clientSetAt reads a client given a base at i, returning its key, its
@@ -2106,8 +2201,13 @@ func (r *resolver) collectClient(f *file, i int, out map[string][]string, parent
 		r.thisSet[r.receiver(f.unitAt(i), []string{"this", f.at(i).v}, i)] = true
 	}
 	key, base, w, maker := r.clientSetAt(f, i)
+	set := key != "" // set up here, not by an interceptor
 	if key == "" {
-		key, base = r.interceptorBase(f, i)
+		var unread string
+		key, base, unread = r.interceptorBase(f, i)
+		if unread != "" {
+			r.tainted[unread] = true // an interceptor whose handler is not read
+		}
 	}
 	if maker != "" {
 		if key != "" {
@@ -2115,10 +2215,22 @@ func (r *resolver) collectClient(f *file, i int, out map[string][]string, parent
 		}
 		return
 	}
+	if !set {
+		if key != "" {
+			// an interceptor that sets the base, the url or the method: what
+			// follows a base read at run time is not known either
+			r.tainted[key] = true
+		}
+	}
 	if key != "" && (base == nil || out[key] != nil && strings.HasPrefix(key, thisKey(f, ""))) {
 		// unknown, or set on this outside a class more than once: which
 		// function's this a request goes through cannot be told
 		r.poisoned[key] = true
+		if base == nil {
+			// a base key given a value read at run time, or an interceptor
+			// that sets one, which taints it above
+			r.runtime[key] = true
+		}
 	}
 	if key != "" && base != nil {
 		out[key] = capped(append(out[key], base...))
@@ -2130,53 +2242,55 @@ func (r *resolver) collectClient(f *file, i int, out map[string][]string, parent
 
 // interceptorBase reads a client whose base is set by its request
 // interceptor, api.interceptors.request.use(c => (c.baseURL = "/api",
-// c)), and returns its key and base.
-func (r *resolver) interceptorBase(f *file, i int) (string, []string) {
+// c)), and returns its key and base. A handler it cannot read - a function
+// named, an async one - changes nothing it knows of, and its client's key
+// comes back as unread.
+func (r *resolver) interceptorBase(f *file, i int) (key string, base []string, unread string) {
 	if f.at(i-1).p(".") || f.at(i-1).p("?.") {
-		return "", nil // read from the start of its path: this.http.interceptors...
+		return "", nil, "" // read from the start of its path: this.http.interceptors...
 	}
 	names, j := memberPath(f, i)
 	n := len(names)
 	if n < 4 || names[n-3] != "interceptors" || names[n-2] != "request" || names[n-1] != "use" || !f.at(j).p("(") {
-		return "", nil
+		return "", nil, ""
 	}
 	recv := names[:n-3]
 	body, fn, param, ok := interceptorHandler(f, j)
 	if !ok {
-		return "", nil
+		return "", nil, r.receiver(f.unitAt(i), recv, i)
 	}
 	end := f.closing(j)
-	key := r.receiver(f.unitAt(i), recv, i)
+	key = r.receiver(f.unitAt(i), recv, i)
 	for k := body; k < end; k++ {
 		if r.over() || f.ts[k].id("interceptors") && k > body {
 			// another interceptor inside: what this one sends is not read,
 			// and reading each nested one whole would cost the square of
 			// their depth
-			return key, nil
+			return key, nil, ""
 		}
 		prop, at, ok := configWrite(f, k, param)
 		switch {
 		case ok && baseKeys[prop] && f.at(at).p("="):
 			if conditional(f, k, fn) {
-				return key, nil // a base for some requests: which, is not read
+				return key, nil, "" // a base for some requests: which, is not read
 			}
 			stop := exprEnd2(f, at+1, end)
-			return key, r.expression(f.unitAt(k), f, at+1, stop, k, 0)
+			return key, r.expression(f.unitAt(k), f, at+1, stop, k, 0), ""
 		case ok && (prop == "url" || prop == "method"):
 			// the request's address or method rewritten: how is not read,
 			// so its routes are not known
-			return key, nil
+			return key, nil, ""
 		case f.at(k).p("{") && objectOpen(f, k) && configObject(f, k, fn, param):
 			// ({...c, baseURL}), return {...c, baseURL}, Object.assign(c, {baseURL})
 			if base, _, found := r.objectBase(f.unitAt(k), f, k); found {
 				if conditional(f, k, fn) {
-					return key, nil
+					return key, nil, ""
 				}
-				return key, base
+				return key, base, ""
 			}
 		}
 	}
-	return "", nil
+	return "", nil, ""
 }
 
 // interceptorHandler reads the function handed to use( at j: where it
@@ -2770,7 +2884,9 @@ func joinBase(bases, paths []string) ([]string, bool) {
 	var out []string
 	routed := false // whether a value built with the base is a route
 	for _, p := range paths {
-		if strings.HasPrefix(p, "http:") || strings.HasPrefix(p, "https:") || strings.HasPrefix(p, "//") {
+		if strings.HasPrefix(p, "http:") || strings.HasPrefix(p, "https:") || strings.HasPrefix(p, "//") || strings.HasPrefix(p, runtimeBase) {
+			// a full URL keeps its own origin, and a base read at run time,
+			// which may be one, its own place
 			out = append(out, p)
 			continue
 		}

@@ -95,6 +95,48 @@ func TestRun_JSONL(t *testing.T) {
 	}
 }
 
+// A route behind a base read at run time is written as {base} and the
+// rest, never resolved against the page; -built keeps it, and the path the
+// code writes whole is still a literal.
+func TestRun_Partial(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app/":
+			_, _ = w.Write([]byte(`<script src="/app.js"></script>`))
+		case "/app.js":
+			_, _ = w.Write([]byte(`const a=axios.create({baseURL:window.API_URL});a.delete("/tasks/"+id);a.post("/tasks/new",{title:t})`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	page := srv.URL + "/app/"
+	_, out, _ := cli(t, "", "-u", page)
+	if want := "DELETE {base}/tasks/{x}\nPOST {base}/tasks/new\n" + srv.URL + "/tasks/\n" + srv.URL + "/tasks/new\n"; out != want {
+		t.Errorf("text:\n got %q\nwant %q", out, want)
+	}
+	_, out, _ = cli(t, "", "-u", page, "-built", "-jsonl")
+	var got []record
+	for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
+		var r record
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatalf("%q: %v", line, err)
+		}
+		got = append(got, r)
+	}
+	want := []record{
+		{URL: "{base}/tasks/{x}", Method: "DELETE", Kind: "partial", Source: srv.URL + "/app.js", Page: page},
+		{URL: "{base}/tasks/new", Method: "POST", Kind: "partial", Source: srv.URL + "/app.js", Page: page, Body: []string{"title"}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("-built -jsonl:\n got %+v\nwant %+v", got, want)
+	}
+	dir := scripts(t, map[string]string{"a.js": `fetch(window.API_URL+"/tasks/"+id)`})
+	if _, out, _ := cli(t, "", "-f", dir, "-built", "-base", "https://app.example.com/"); out != "GET {base}/tasks/{x}\n" {
+		t.Errorf("-f with -base: %q", out)
+	}
+}
+
 // Pages come from -u, a list or a pipe; each route is written once.
 func TestRun_Pages(t *testing.T) {
 	srv := app(t)

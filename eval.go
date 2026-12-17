@@ -38,7 +38,15 @@ const (
 	unknownParam = "\x01"
 	absent       = "\x02" // a parameter no argument was passed for: undefined
 	pageHost     = "\x03" // location.host or location.origin: the page's own origin
+	// runtimeBase marks a base the code puts in front of a path whose value
+	// is read only at run time: window.API_URL + "/tasks". A value starts
+	// with it or holds none.
+	runtimeBase = "\x04"
 )
+
+// runtimeBases is the value of a base read at run time, shared: nothing
+// writes to a value's slice.
+var runtimeBases = []string{runtimeBase}
 
 // pageHosted reports whether names refer to the page's own host or
 // origin: location.host, window.location.origin.
@@ -125,6 +133,8 @@ type resolver struct {
 	es5            map[*file]map[string]map[string]span // the fields of each constructor function, by file
 	clients        map[string][]string                  // base URLs of the clients the scripts create
 	poisoned       map[string]bool                      // clients whose base is set to something unknown
+	runtime        map[string]bool                      // poisoned clients given a base, under a base key, read at run time
+	tainted        map[string]bool                      // poisoned clients something else made unknown: see runtimeOnly
 	rewrite        *rewrite                             // the single URL rewriting the scripts set up
 	written        map[string][]baseForm                // how each client's base is written
 	ownBases       map[objectPos]ownBase                // the base each request object names
@@ -180,6 +190,9 @@ func operand(f *file, i, hi, depth int) (node, int, bool) {
 		// when it is evaluated, a rest parameter's count among them
 		shut := f.closing(i)
 		n, j = node{k: 'j', f: f, lo: i, hi: shut, s: f.at(shut + 4).v}, shut+6
+	case t.id("new") && f.at(i+1).id("URL") && f.at(i+2).p("(") && i+2 < hi && pageOrigin(f, i+2):
+		// new URL(location.href).origin: the page's own origin
+		n, j = node{k: 'l', s: pageHost}, f.closing(i+2)+3
 	case t.id("new") && f.at(i+1).id("URL") && f.at(i+2).p("(") && i+2 < hi:
 		// new URL(path) or new URL(path, location.origin): the path
 		shut := f.closing(i + 2)
@@ -886,6 +899,15 @@ func (r *resolver) restValue(name string, e int) []string {
 // restKey is where a scope keeps how many values a rest parameter got.
 func restKey(name string) string { return "...\x00" + name }
 
+// pageOrigin reports whether the URL made of the one argument in the
+// parentheses at open is the page's own address and its origin or host is
+// read: new URL(location.href).origin.
+func pageOrigin(f *file, open int) bool {
+	shut := f.closing(open)
+	return pageBase(f, open+1, shut) && f.at(shut+1).p(".") && (f.at(shut+2).id("origin") || f.at(shut+2).id("host")) &&
+		!followed(f, shut+3)
+}
+
 // followed reports whether a member access, call or index follows at i,
 // in which case the call before it is not the value.
 func followed(f *file, i int) bool {
@@ -1097,7 +1119,7 @@ func used(v []string) int {
 // expression whose value is unknown.
 func (r *resolver) template(u *unit, parts []part, at, depth int) ([]string, int) {
 	outs, names := []string{""}, 0
-	for _, p := range parts {
+	for pi, p := range parts {
 		if len(p.s) > maxRoute {
 			return nil, 0 // longer than any route: not part of one
 		}
@@ -1109,6 +1131,9 @@ func (r *resolver) template(u *unit, parts []part, at, depth int) ([]string, int
 		}
 		sub := newFile("", lex(p.s, exprTokens))
 		var v []string
+		// whether the expression can be a base: not a value an encoding
+		// call makes
+		lead := sub.at(0).k != kID || !unknownCalls[sub.at(0).v] || !sub.at(1).p("(")
 		if nodes, end := chain(sub, 0, len(sub.ts)); nodes != nil && end == len(sub.ts) {
 			var k int
 			v, k = r.evaluate(u, nodes, at, depth+1, true)
@@ -1118,10 +1143,64 @@ func (r *resolver) template(u *unit, parts []part, at, depth int) ([]string, int
 		}
 		if v == nil {
 			v = []string{unknown} // shape rejects a value that starts with unknown
+			if lead && len(outs) == 1 && outs[0] == "" && pi+1 < len(parts) && !parts[pi+1].expr && basePath(parts[pi+1].s) {
+				// `${base}/tasks`: a base read at run time
+				v = runtimeBases
+				names++
+			}
 		}
 		outs = product(outs, v)
 	}
 	return outs, names
+}
+
+// runtimeLead returns where the path begins in a concatenation whose
+// first operand is unknown, or -1. The operand is a base when a path
+// follows it: one written right after it (basePath), or, unless strict, a
+// root-relative path after more unknowns - a host, then a path. A chain
+// never starts with an unknown call, so the operand is a name, a member,
+// a call of the scripts or an expression.
+func runtimeLead(vals [][]string, strict bool) int {
+	if len(vals) < 2 {
+		return -1
+	}
+	if len(vals[1]) > 0 && allFunc(vals[1], basePath) {
+		return 1
+	}
+	if strict {
+		return -1
+	}
+	for i := 1; i < len(vals); i++ {
+		if rootedAll(vals[i]) {
+			return i
+		}
+	}
+	return -1
+}
+
+// allFunc reports whether f holds for every value.
+func allFunc(v []string, f func(string) bool) bool {
+	for _, s := range v {
+		if !f(s) {
+			return false
+		}
+	}
+	return true
+}
+
+// basePath reports whether v, written right after a base, starts a path:
+// a slash and more, not two, which would start a host; or a word and a
+// slash - api/ of base + "api/users" - which a base ending in a slash
+// takes. A word alone is not: px of size + "px", or a name of fields.
+func basePath(v string) bool {
+	if strings.HasPrefix(v, "/") {
+		return len(v) > 1 && v[1] != '/' && v[1] != '?' && v[1] != '#'
+	}
+	i := 0
+	for i < len(v) && (v[i] >= 'a' && v[i] <= 'z' || v[i] >= 'A' && v[i] <= 'Z' || v[i] >= '0' && v[i] <= '9' || v[i] == '-' || v[i] == '_') {
+		i++
+	}
+	return i >= 2 && i < len(v) && v[i] == '/'
 }
 
 // field returns the values of this.X in the class enclosing at.
@@ -1354,9 +1433,9 @@ func product(a, b []string) []string {
 
 // evaluate returns the values of a concatenation, with unknown for each
 // unknown operand, and how many names went into them. An unknown first
-// operand yields no value, unless strict is false and a root-relative
-// path follows it, written or evaluated: a host followed by a path is the
-// path.
+// operand yields no value, unless a path follows it (runtimeLead): what
+// is in front of a path is then its base, read at run time, and the value
+// starts with runtimeBase.
 func (r *resolver) evaluate(u *unit, nodes []node, at, depth int, strict bool) ([]string, int) {
 	if len(nodes) == 0 || depth > maxDepth || r.over() || !r.enter() {
 		return nil, 0
@@ -1377,23 +1456,17 @@ func (r *resolver) evaluate(u *unit, nodes []node, at, depth int, strict bool) (
 		used += k
 	}
 	if vals[0] == nil {
-		if strict {
-			return nil, 0
-		}
-		lead := -1
-		for i := 1; i < len(vals) && lead < 0; i++ {
-			if rootedAll(vals[i]) {
-				lead = i
-			}
-		}
+		lead := runtimeLead(vals, strict)
 		if lead < 0 {
 			return nil, 0
 		}
-		used = 0
+		// what is in front of the path is a base read at run time
+		used = 1
 		for _, k := range names[lead:] {
 			used += k
 		}
-		vals = vals[lead:]
+		vals[lead-1] = runtimeBases // lead is at least 1: the slot before it
+		vals = vals[lead-1:]
 	}
 	outs := []string{""}
 	for _, v := range vals {

@@ -1808,7 +1808,11 @@ func (r *resolver) send(g *fn, s sink, method string, emit func(*file, int, stri
 		return
 	}
 	ms := r.sinkMethods(g, s, at, method)
+	known := r.knownSender(g.u.f, s.at)
 	for _, x := range v {
+		if !known && strings.HasPrefix(x, runtimeBase) {
+			continue // behind a base read at run time, sent by what may not send
+		}
 		if p := shape(x); p != "" {
 			for _, m := range ms {
 				emit(g.u.f, s.at, p, m, queryNames(x))
