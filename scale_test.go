@@ -23,6 +23,25 @@ const scaleClient = "const api=axios.create({baseURL:'/api'});"
 // scaleInputs are every input built to grow some part of the reader - many
 // uses, instances, classes, members, fields, nested scopes, calls - by n.
 var scaleInputs = map[string]func(n int) string{
+	"blocked-classes": func(n int) string {
+		// classes of one name, each in its own block and made there
+		return seqN(n, func(i int) string {
+			return fmt.Sprintf("{class S{constructor(h){this.h=h}l(){return this.h.get('/i%d')}}const a=axios.create({baseURL:'/a'});new S(a).l()}", i)
+		})
+	},
+	"made-clients": func(n int) string {
+		// a client a function makes, from options of many keys, sent through often
+		return "function mk(){return axios.create({" + seqN(n, func(i int) string { return fmt.Sprintf("k%d:%d,", i, i) }) + "timeout:1})}const c=mk();" +
+			seqN(n, func(i int) string { return fmt.Sprintf("c.get('/x%d');", i) })
+	},
+	"accessor-options": func(n int) string {
+		return "const c=axios.create({" + seqN(n, func(i int) string { return fmt.Sprintf("get k%d(){return %d},", i, i) }) + "baseURL:'/api'});" +
+			seqN(n, func(i int) string { return fmt.Sprintf("c.get('/x%d');", i) })
+	},
+	"pattern-writes": func(n int) string {
+		return "const o={baseURL:'/api'};" + seqN(n, func(i int) string { return fmt.Sprintf("[o.k%d]=[%d];({a:o.j%d}=v);", i, i, i) }) +
+			"const c=axios.create(o);" + seqN(n, func(i int) string { return fmt.Sprintf("c.get('/x%d');", i) })
+	},
 	"uses-heavy": func(n int) string {
 		return "const api=axios.create({baseURL:'/api'});class S{constructor(h){this.h=h}l(){return this.h.get('/i')}}" + seqN(5000, func(i int) string { return "new S(api).l();" }) + seqN(n, func(i int) string { return "api.get('/x');" })
 	},

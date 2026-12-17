@@ -247,6 +247,9 @@ func TestResolve_Deadline(t *testing.T) {
 			return fmt.Sprintf("function m%d(p,q=m%d(p)){return m%d(p+'/a',q)}", i, (i+1)%20000, (i+1)%20000)
 		}) + "fetch(m0('/api'))")},
 		{"curried arrows", one("const B='/api';const g=" + seq(40000, func(i int) string { return fmt.Sprintf("a%d=>", i) }) + "fetch(B+'/y'+a0);")},
+		{"classes of one name in fifty thousand blocks", one(strings.Repeat("{class S{constructor(h){this.h=h}l(){return this.h.get('/i')}}new S(api).l()}", 50000))},
+		{"a made client of many options sent through often", one("function mk(){return axios.create({" + seq(50000, func(i int) string { return fmt.Sprintf("k%d:1,", i) }) + "baseURL:'/a'})}const c=mk();" +
+			strings.Repeat("c.get('/x');", 50000))},
 		{"calls nested in their arguments", one(`function f(a){return "/p"+a}fetch(` + strings.Repeat("f(", 80000) + `"/x"` + strings.Repeat(")", 80000) + ")")},
 	}
 	for _, c := range injectedPerfs() {

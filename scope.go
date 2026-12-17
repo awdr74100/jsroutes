@@ -627,7 +627,8 @@ func picks(f *file) {
 }
 
 // boundIn reports whether the token at j, in a parameter list or a
-// pattern, is a name it binds: not a member, and not a key before a colon.
+// pattern, is a name it binds: not a member, not the object of a member
+// written, and not a key before a colon.
 func boundIn(f *file, j int) bool {
 	t := f.ts[j]
 	if t.k != kID || notNames[t.v] {
@@ -637,7 +638,9 @@ func boundIn(f *file, j int) bool {
 	if prev.p(".") || prev.p("?.") {
 		return false
 	}
-	return !f.at(j + 1).p(":")
+	next := f.at(j + 1)
+	// o.k, o?.k, o[k]: a member the pattern writes, not a name it binds
+	return !next.p(":") && !next.p(".") && !next.p("?.") && !next.p("[")
 }
 
 // assignsValue reports whether name = at i assigns the value that

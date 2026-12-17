@@ -1549,8 +1549,8 @@ func (r *resolver) riskyUses(u *unit, name string) []int32 {
 			}
 		case !known || after.p("("):
 			out = append(out, j32)
-		case (memberWritten(f, j) || after.id("of") || after.id("in")) && baseKeys[path[0]]:
-			// o.baseURL = x, for (o.baseURL of list)
+		case (memberWritten(f, j) || inPattern(f, j) || after.id("of") || after.id("in")) && baseKeys[path[0]]:
+			// o.baseURL = x, [o.baseURL] = v, ({k: o.baseURL} = v), for (o.baseURL of list)
 			out = append(out, j32)
 		}
 	}
@@ -1772,10 +1772,21 @@ func (r *resolver) newCalls(f *file) map[int][]int {
 		return m
 	}
 	m := map[int][]int{}
+	var scoped map[binding]int
 	for i, t := range f.ts {
 		if t.id("new") && f.at(i+1).k == kID && f.at(i+2).p("(") {
 			if cf, c := r.classNamed(f, i+1); c != nil && cf == f {
 				m[c.lo] = append(m[c.lo], i)
+			} else if f.className(f.at(i+1).v) == nil {
+				// two classes of one name, each bound in its own block: the
+				// instance is of the one the name is bound to where it is made
+				if scoped == nil {
+					scoped = scopedClasses(f)
+				}
+				name := f.at(i + 1).v
+				if k, ok := scoped[binding{f.unitAt(i + 1).owner(name), name}]; ok && k >= 0 {
+					m[f.cls[k].lo] = append(m[f.cls[k].lo], i)
+				}
 			}
 		}
 	}
@@ -1783,6 +1794,28 @@ func (r *resolver) newCalls(f *file) map[int][]int {
 		r.news = map[*file]map[int][]int{}
 	}
 	r.news[f] = m
+	return m
+}
+
+// scopedClasses indexes the named classes of f by the scope that binds
+// each name; -1 for two of one name in one scope.
+func scopedClasses(f *file) map[binding]int {
+	m := map[binding]int{}
+	for k := range f.cls {
+		c := &f.cls[k]
+		if c.name == "" {
+			continue
+		}
+		key := binding{f.unitAt(c.lo - 1).owner(c.name), c.name}
+		if key.u == nil {
+			continue
+		}
+		if _, seen := m[key]; seen {
+			m[key] = -1
+		} else {
+			m[key] = k
+		}
+	}
 	return m
 }
 
@@ -1835,12 +1868,36 @@ func unreadOptions(u *unit, sp span, depth int) bool {
 			return false
 		}
 		ret, ok := returnedSpan(f, g, f.at(open-1).v)
-		return ok && unreadOptions(f.unitAt(ret.lo), ret, depth+1)
+		return ok && (unreadOptions(f.unitAt(ret.lo), ret, depth+1) || madeWithBase(f.unitAt(ret.lo), ret))
 	}
 	j := open + 1
 	t := f.at(j)
 	unknownArg := t.k == kID && !notNames[t.v] && (f.at(j+1).p(".") || f.at(j+1).p("?.") || f.at(j+1).p("(") || f.at(j+1).p("["))
 	return unknownArg && makesClient(f, open) && !showsNoBase(f, j, f.closing(open))
+}
+
+// madeWithBase reports whether the value at sp is a client made from
+// options that hold a base, as holdsBase finds one: x.create({baseURL}),
+// x.create(o). Made inside a function, that base is not read where the
+// function's result is used.
+func madeWithBase(u *unit, sp span) bool {
+	f := u.f
+	end := sp.hi - 1
+	if sp.hi <= sp.lo || !f.at(end).p(")") {
+		return false
+	}
+	open := int(f.pair[end])
+	if open <= sp.lo || !makesClient(f, open) {
+		return false
+	}
+	// read once: every request through the function's client asks
+	k := objKey{open, "madeWithBase"}
+	if v, ok := f.read[k]; ok {
+		return v.(bool)
+	}
+	held := holdsBase(u, span{open + 1, end}, 0)
+	f.remember(k, held)
+	return held
 }
 
 // showsNoBase reports whether the options at j..end visibly hold no base:
@@ -2259,6 +2316,9 @@ func memberPath(f *file, i int) ([]string, int) {
 func (r *resolver) objectBase(u *unit, f *file, open int) (base []string, w *baseForm, found bool) {
 	end := f.closing(open)
 	for j := open + 1; j < end; j = exprEnd2(f, j, end) + 1 {
+		if int(f.encl[j]) == open && baseAccessorAt(f, j) {
+			return nil, nil, true // computed when read: the base is unknown
+		}
 		lo, key, ok := baseKeyAt(f, j)
 		if !ok || int(f.encl[j]) != open {
 			continue
@@ -2294,6 +2354,18 @@ func baseKeyAt(f *file, j int) (int, string, bool) {
 		}
 	}
 	return 0, "", false
+}
+
+// baseAccessorAt reports whether a property at j gives a base key by code
+// run when it is read: get baseURL() {...}, set baseURL(v) {...}, or the
+// method baseURL() {...}.
+func baseAccessorAt(f *file, j int) bool {
+	t := f.at(j)
+	if (t.id("get") || t.id("set")) && !f.at(j+1).p("(") {
+		j++
+		t = f.at(j)
+	}
+	return (t.k == kID || t.k == kStr) && baseKeys[t.v] && f.at(j+1).p("(") && !f.at(j-1).p(".")
 }
 
 // shared reports whether the member set at i is shared by every
