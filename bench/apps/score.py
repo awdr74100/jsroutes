@@ -13,7 +13,12 @@ the API prefix the document's paths are relative to taken off, every
 {name}, ${...} and :name one {x}, compared without case. A found path
 matches a document path whose every segment equals it, a {x} of the
 document standing for any one segment; where several match, the ones with
-the fewest {x}.
+the fewest {x}. A partial route, {base}/rest, whose base the code reads
+only at run time, matches a document path that is a base of up to three
+whole segments, none a {x}, followed by the rest; a rest of one segment
+only behind no base or the app's API prefix (apps.tsv), so that one word
+does not match whatever ends with it; where several bases fit, the
+shortest.
 
 Per app this prints the document's routes found with their method, found by
 path only, and the document's size; what jsroutes printed that the document
@@ -199,6 +204,13 @@ def matcher(doc, prefix, page_dir):
     return match
 
 
+# A partial route's URL starts with this: what comes before the rest is
+# unknown.
+PARTIAL = "{base}"
+# The most segments a partial route's base is taken to have.
+MAX_BASE = 3
+
+
 class Document:
     def __init__(self, routes):
         self.routes = {(m, template(p)) for m, p in routes}
@@ -216,6 +228,40 @@ class Document:
             return set()
         least = min(n for n, _ in hits)
         return {p for n, p in hits if n == least}
+
+    def partial(self, rest, prefix):
+        """Match the rest of a partial route: a document path that is a base
+        of whole literal segments followed by the rest, segment for segment
+        equal: a literal of the rest matches only the same literal - never a
+        {x} of the document, which with a base free to choose would let any
+        word land on a placeholder - and a {x} of the rest only a {x}, as a
+        route printed whole does. A rest of one segment is
+        matched only behind no base or the API prefix. Where several match,
+        the ones behind the shortest base, then with the fewest {x}."""
+        rs = template(rest).strip("/").split("/")
+        prefix = template(prefix or "/")
+        found = []
+        for p in self.paths:
+            ps = p.strip("/").split("/")
+            n = len(ps) - len(rs)
+            if n < 0 or n > MAX_BASE or any("{x}" in s for s in ps[:n]):
+                continue
+            base = "/" + "/".join(ps[:n]) if n else ""
+            if len(rs) < 2 and base not in ("", prefix if prefix != "/" else ""):
+                continue
+            if rs == ps[n:]:
+                found.append((n, p.count("{x}"), p))
+        if not found:
+            return set()
+        least = min((n, x) for n, x, _ in found)
+        return {p for n, x, p in found if (n, x) == least}
+
+
+def partial_rest(r):
+    """The rest of a partial route, or None for any other."""
+    if r.get("kind") == "partial" and r["url"].startswith(PARTIAL):
+        return r["url"][len(PARTIAL) :]
+    return None
 
 
 # ---- the recording proxy
@@ -422,16 +468,24 @@ def score(app, binary, extra, doc, scope_all=True, snapshot=False):
     match = matcher(doc, app["prefix"], app["page"].rsplit("/", 1)[0])
     other_host = set()
     with_method, by_path, full, methodless = set(), set(), set(), set()
-    noise = {"built": set(), "literal": set()}
+    noise = {"built": set(), "literal": set(), "partial": set()}
+    partial_paths = set()
     for r in records:
-        t = found_path(r["url"], origin)
-        if t is None:
-            other_host.add(r["url"])
-            continue
         m = (r.get("method") or "").upper()
-        hits, under = match(t)
-        if not hits:
-            noise[r["kind"]].add(t)
+        rest = partial_rest(r)
+        if rest is not None:
+            hits, under = doc.partial(rest, app["prefix"]), False
+            if not hits:
+                noise["partial"].add(PARTIAL + template(rest))
+            partial_paths |= hits
+        else:
+            t = found_path(r["url"], origin)
+            if t is None:
+                other_host.add(r["url"])
+                continue
+            hits, under = match(t)
+            if not hits:
+                noise[r["kind"]].add(t)
         for p in hits:
             by_path.add(p)
             if under:
@@ -463,10 +517,14 @@ def score(app, binary, extra, doc, scope_all=True, snapshot=False):
         recs, rec_in, _, _ = read(binary, page, ["-H", f"Cookie: {cookie}", *extra])
         hit, meth = set(), set()
         for r in recs:
-            t = found_path(r["url"], origin)
-            if t is None:
-                continue
-            hits, _ = match(t)
+            rest = partial_rest(r)
+            if rest is not None:
+                hits = doc.partial(rest, app["prefix"])
+            else:
+                t = found_path(r["url"], origin)
+                if t is None:
+                    continue
+                hits, _ = match(t)
             hit |= hits
             m = (r.get("method") or "").upper()
             meth |= {(m, p) for p in hits if (m, p) in doc.routes}
@@ -500,7 +558,7 @@ def score(app, binary, extra, doc, scope_all=True, snapshot=False):
     with open(os.path.join(detail, "missed.txt"), "w", encoding="utf-8") as f:
         f.writelines(f"{m} {p}\n" for m, p in sorted(doc.routes, key=lambda r: r[1]) if p not in hit_paths)
     with open(os.path.join(detail, "noise.txt"), "w", encoding="utf-8") as f:
-        for kind in ("built", "literal"):
+        for kind in ("built", "literal", "partial"):
             f.writelines(f"{kind} {t}\n" for t in sorted(noise[kind]))
 
     return {
@@ -510,10 +568,12 @@ def score(app, binary, extra, doc, scope_all=True, snapshot=False):
         "path_only": len(path_only),
         "found_paths": len(by_path),
         "full_paths": len(full),
+        "partial_paths": len(partial_paths),
         "literal": len(literal),
         "literal_full": len(literal_full),
         "noise_built": len(noise["built"]),
         "noise_literal": len(noise["literal"]),
+        "noise_partial": len(noise["partial"]),
         "noise": noise,
         "printed": len(records),
         "other_host": len(other_host),
@@ -538,6 +598,7 @@ KEYS = (
     "paths",
     "noise_built",
     "noise_literal",
+    "noise_partial",
 )
 
 
@@ -554,9 +615,12 @@ def describe(app, s):
         f" {s['found_paths']}/{s['paths']} paths ({s['full_paths']} at the full URL)"
         f" | literal baseline: {s['literal']}/{s['paths']} paths ({s['literal_full']} at the full URL)"
     )
-    print(f"   not in the document: {s['noise_built']} built, {s['noise_literal']} literal")
-    for kind in ("built", "literal"):
-        if s["noise"][kind]:
+    print(
+        f"   not in the document: {s['noise_built']} built, {s['noise_literal']} literal,"
+        f" {s.get('noise_partial', 0)} partial ({s.get('partial_paths', 0)} paths found as partial)"
+    )
+    for kind in ("built", "literal", "partial"):
+        if s["noise"].get(kind):
             print(f"     {kind}:", ", ".join(sorted(s["noise"][kind])[:8]))
     si = s.get("signed_in")
     if si:
@@ -575,23 +639,25 @@ def table(rows):
     total = dict.fromkeys(KEYS, 0)
     print(
         "\n| app | front end | backend | document routes | with method | + path only"
-        " | paths found (at full URL) | literal baseline (at full URL) | not in doc (built / literal) |"
+        " | paths found (at full URL) | literal baseline (at full URL) | not in doc (built / literal / partial) |"
     )
     print("|---|---|---|---|---|---|---|---|---|")
     for app, s in rows:
         print(
             f"| {app['name']} | {app['frontend']} ({app['bundler']}) | {app['backend']} | {s['routes']} |"
             f" {s['with_method']} | {s['path_only']} | {s['found_paths']}/{s['paths']} ({s['full_paths']}) |"
-            f" {s['literal']}/{s['paths']} ({s['literal_full']}) | {s['noise_built']} / {s['noise_literal']} |"
+            f" {s['literal']}/{s['paths']} ({s['literal_full']}) | {s['noise_built']} / {s['noise_literal']}"
+            f" / {s.get('noise_partial', 0)} |"
         )
         for k in KEYS:
-            total[k] += s[k]
+            total[k] += s.get(k, 0)
     print(
         f"\nTOTAL {len(rows)} apps: {total['with_method']}/{total['routes']} routes with method,"
         f" +{total['path_only']} path only; {total['found_paths']}/{total['paths']} paths"
         f" ({total['full_paths']} at the full URL); literal baseline {total['literal']}/{total['paths']} paths"
         f" ({total['literal_full']} at the full URL);"
-        f" not in the documents {total['noise_built']} built, {total['noise_literal']} literal"
+        f" not in the documents {total['noise_built']} built, {total['noise_literal']} literal,"
+        f" {total['noise_partial']} partial"
     )
     signed = [(app, s) for app, s in rows if s.get("signed_in")]
     if signed:

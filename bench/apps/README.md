@@ -63,12 +63,23 @@ case (the two .NET backends route without case).
 It matches a document path whose every segment equals it, a `{x}` of the
 document standing for any one segment; where several match, the ones with
 the fewest `{x}`. HEAD and OPTIONS are left out of the documents.
+A partial route - `{base}/rest`, printed where the code puts a base it
+reads only at run time in front of a path - matches a document path that
+is a base of up to three whole segments, none a `{x}`, followed by the
+rest segment for segment: a literal of the rest only the same literal,
+never a `{x}` of the document - with a base free to choose, any word would
+otherwise land on a placeholder - and a `{x}` only a `{x}`. Where several
+bases fit, the shortest. A rest of one segment is matched only behind no
+base or the app's API prefix, so that one word does not match every path
+that ends with it. Holding each app to a single base, the most common,
+gives the same count. `python3 -I bench/apps/score_test.py` tests the
+matching.
 
 - **with method**: document routes (method + path) found with the right method.
 - **+ path only**: document routes not found with their method whose path jsroutes printed with no method; a path printed only with another method counts as neither.
 - **paths found**: document paths found at all; in brackets, those found at the URL the app serves them at. A route the code writes without the API prefix its client adds at run time (`/series` for `/api/v3/series`, the prefix column of `apps.tsv`), or as a relative URL that jsroutes resolves against the page's directory (`/web/Items` for `Items` read from `/web/`), is matched by its path all the same and counted only outside the brackets.
 - **literal baseline**: document paths a plain reading of quoted literal paths in the same scripts finds - `bench/realworld`'s `LITERAL` rule, run over the bodies the recorder kept (whole scripts, and the inline scripts of pages).
-- **not in doc**: distinct paths jsroutes printed on the app's origin that match no document path, `built` apart from `literal`. Most literal ones are the front end's own page routes (`/login`, `/settings`), which no API document lists; a built one is more often a real miss of the matching or a wrong route.
+- **not in doc**: distinct paths jsroutes printed on the app's origin that match no document path, `built` apart from `literal` and `partial`. Most literal ones are the front end's own page routes (`/login`, `/settings`), which no API document lists; a built one is more often a real miss of the matching or a wrong route.
 
 ## Caveats
 
