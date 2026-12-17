@@ -846,7 +846,8 @@ func escapeAt(f *file, i int) {
 		return
 	}
 	switch {
-	case len(path) > 0 && memberWritten(f, i):
+	case len(path) > 0 && (memberWritten(f, i) || inPattern(f, i)):
+		// o.k = v, and [o.k] = v, ({a: o.k} = v): a member written
 		u.changed(t.v, imp, isImport, path, known)
 	case len(path) == 1 && f.at(end).p("(") && obj && thisless(f, u.tally.value[t.v], path[0]):
 		// a function it holds that cannot change it through this

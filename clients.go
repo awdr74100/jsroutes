@@ -64,6 +64,10 @@ func (r *resolver) clientsOf(files []*file) map[string][]string {
 func (r *resolver) clientSetAt(f *file, i int) (key string, base []string, w *baseForm, maker string) {
 	u := f.unitAt(i)
 	names, j := memberPath(f, i)
+	if n := len(names); n >= 3 && names[n-2] == "defaults" && baseKeys[names[n-1]] && inPattern(f, i) {
+		// [c.defaults.baseURL] = v: a base the pattern gives is not read
+		return r.receiver(u, names[:n-2], i), nil, nil, ""
+	}
 	if n := len(names); n >= 3 && names[n-2] == "defaults" && baseKeys[names[n-1]] && f.at(j).p("=") {
 		end := exprEnd2(f, j+1, len(f.ts))
 		return r.receiver(u, names[:n-2], i), r.expression(u, f, j+1, end, i, 0), baseFormAt(u, f, j+1, end), ""
