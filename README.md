@@ -220,7 +220,7 @@ written independently of jsroutes:
 
 | Benchmark | What it is | Literal strings alone | jsroutes |
 | --- | --- | --- | --- |
-| [`realworld`](bench/realworld) | 15 front ends of one app (React, Next.js, Angular with and without SSR, Vue 2 & 3, Svelte, TanStack Start, React Router 7 & 8, Nuxt 3, SolidStart, Qwik, Astro), truth from their source | 57 / 122 paths | **122 / 122 paths, 192 / 194 with the right method**, 5 routes not in the API |
+| [`realworld`](bench/realworld) | 15 front ends of one app (React, Next.js, Angular with and without SSR, Vue 2 & 3, Svelte, TanStack Start, React Router 7 & 8, Nuxt 3, SolidStart, Qwik, Astro), truth from their source | 57 / 122 paths | **122 / 122 paths, 192 / 194 with the right method**, 4 routes not in the API |
 | [`wrappers`](bench/wrappers) | 11 open-source front ends whose API client is a class or an object of their own, truth from their source | — | **124 / 216 with the right method, 0 printed with a wrong base** |
 | [`clients`](bench/clients) | one module per HTTP client library, built with Vite 8 and webpack 5 | — | **36–37 / 38 with the right method** |
 | [`apps`](bench/apps) | 19 open-source apps in Docker, read from their live page, truth from their own OpenAPI documents | 1197 / 2882 paths | **1536 / 2882 paths, 1013 / 3803 routes with the right method** |
