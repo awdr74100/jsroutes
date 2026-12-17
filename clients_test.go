@@ -712,3 +712,52 @@ func TestResolve_SixthReview(t *testing.T) {
 		})
 	}
 }
+
+// TestResolve_ForwardingClient reads a client made by a factory whose verb
+// methods each forward their own verb to one request function - get:
+// c("GET"), with c = m => o => send({...o, method: m}) - as a client whose
+// base is not read: its requests, given as options, are partial. Each near
+// miss leaves the evidence short, or an interceptor that may send another
+// address.
+func TestResolve_ForwardingClient(t *testing.T) {
+	for _, c := range []struct {
+		name, src string
+		routes    []string // as main reads them, where this rule says nothing
+		partial   []string
+	}{
+		{"a client from a verb-forwarding factory", `const s=async t=>fetch(t.url,t),c=e=>t=>s({...t,method:e});const E=(e={})=>{let t=e;return{get:c("GET"),post:c("POST"),delete:c("DELETE"),request:s}};const D=E(T({baseUrl:"/api/v2"}));const O=e=>(e?.client??D).get({url:"/admin/invite-links",...e}),P=e=>D.post({url:"/projects/{id}/tasks",...e});`, nil, []string{"GET /admin/invite-links", "POST /projects/{x}/tasks"}},
+		{"verbs forwarded by a function of parenthesised parameters", `const s=async t=>fetch(t.url,t),c=(e)=>async(t)=>s({...t,method:e});const E=(e={})=>{let t=e;return{get:c("GET"),post:c("POST"),delete:c("DELETE"),request:s}};const D=E(T({baseUrl:"/api/v2"}));const O=e=>(e?.client??D).get({url:"/admin/invite-links",...e}),P=e=>D.post({url:"/projects/{id}/tasks",...e});`, nil, []string{"GET /admin/invite-links", "POST /projects/{x}/tasks"}},
+		{"an interceptor that sends the request on", `const s=async t=>fetch(t.url,t),c=e=>t=>s({...t,method:e});const E=(e={})=>{let t=e;return{get:c("GET"),post:c("POST"),delete:c("DELETE"),request:s}};const D=E(T({baseUrl:"/api/v2"}));const O=e=>(e?.client??D).get({url:"/admin/invite-links",...e}),P=e=>D.post({url:"/projects/{id}/tasks",...e});D.interceptors.request.use((e,t)=>{let r=e;if(x)return r;r=new Request(e,{headers:h});return log(r),r});`, nil, []string{"GET /admin/invite-links", "POST /projects/{x}/tasks"}},
+		{"an interceptor that returns the request", `const s=async t=>fetch(t.url,t),c=e=>t=>s({...t,method:e});const E=(e={})=>{let t=e;return{get:c("GET"),post:c("POST"),delete:c("DELETE"),request:s}};const D=E(T({baseUrl:"/api/v2"}));const O=e=>(e?.client??D).get({url:"/admin/invite-links",...e}),P=e=>D.post({url:"/projects/{id}/tasks",...e});D.interceptors.request.use((e,t)=>e);`, nil, []string{"GET /admin/invite-links", "POST /projects/{x}/tasks"}},
+		{"one verb", `const s=async t=>fetch(t.url,t),c=e=>t=>s({...t,method:e});const E=(e={})=>{return{get:c("GET"),request:s}};const D=E(T({baseUrl:"/api/v2"}));const O=e=>(e?.client??D).get({url:"/admin/invite-links",...e}),P=e=>D.post({url:"/projects/{id}/tasks",...e});`, nil, nil},
+		{"a verb given another verb", `const s=async t=>fetch(t.url,t),c=e=>t=>s({...t,method:e});const E=(e={})=>{return{get:c("POST"),post:c("POST")}};const D=E(T({baseUrl:"/api/v2"}));const O=e=>(e?.client??D).get({url:"/admin/invite-links",...e}),P=e=>D.post({url:"/projects/{id}/tasks",...e});`, nil, nil},
+		{"verbs from two functions", `const s=async t=>fetch(t.url,t),c=e=>t=>s({...t,method:e});const d=e=>t=>s({...t,method:e});const E=(e={})=>{return{get:c("GET"),post:d("POST")}};const D=E(T({baseUrl:"/api/v2"}));const O=e=>(e?.client??D).get({url:"/admin/invite-links",...e}),P=e=>D.post({url:"/projects/{id}/tasks",...e});`, nil, nil},
+		{"a verb that is something else", `const s=async t=>fetch(t.url,t),c=e=>t=>s({...t,method:e});const E=(e={})=>{return{get:c("GET"),post:c("POST"),put:1}};const D=E(T({baseUrl:"/api/v2"}));const O=e=>(e?.client??D).get({url:"/admin/invite-links",...e}),P=e=>D.post({url:"/projects/{id}/tasks",...e});`, nil, nil},
+		{"a verb not made the method", `const s=async t=>fetch(t.url,t),c=e=>t=>s({...t,verb:e});const E=(e={})=>{let t=e;return{get:c("GET"),post:c("POST"),delete:c("DELETE"),request:s}};const D=E(T({baseUrl:"/api/v2"}));const O=e=>(e?.client??D).get({url:"/admin/invite-links",...e}),P=e=>D.post({url:"/projects/{id}/tasks",...e});`, nil, nil},
+		{"the options made the method", `const s=async t=>fetch(t.url,t),c=e=>t=>s({...t,method:t});const E=(e={})=>{let t=e;return{get:c("GET"),post:c("POST"),delete:c("DELETE"),request:s}};const D=E(T({baseUrl:"/api/v2"}));const O=e=>(e?.client??D).get({url:"/admin/invite-links",...e}),P=e=>D.post({url:"/projects/{id}/tasks",...e});`, nil, nil},
+		{"a function that makes no one request", `const s=async t=>fetch(t.url,t),c=e=>t=>{s(t);return e};const E=(e={})=>{let t=e;return{get:c("GET"),post:c("POST"),delete:c("DELETE"),request:s}};const D=E(T({baseUrl:"/api/v2"}));const O=e=>(e?.client??D).get({url:"/admin/invite-links",...e}),P=e=>D.post({url:"/projects/{id}/tasks",...e});`, nil, nil},
+		{"a request made and more", `const s=async t=>fetch(t.url,t),c=e=>t=>s({...t,method:e}).then(g);const E=(e={})=>{let t=e;return{get:c("GET"),post:c("POST"),delete:c("DELETE"),request:s}};const D=E(T({baseUrl:"/api/v2"}));const O=e=>(e?.client??D).get({url:"/admin/invite-links",...e}),P=e=>D.post({url:"/projects/{id}/tasks",...e});`, nil, nil},
+		{"the object returned by a nested function", `const s=async t=>fetch(t.url,t),c=e=>t=>s({...t,method:e});const E=(e={})=>{const g=()=>{return{get:c("GET"),post:c("POST")}};return g};const D=E(T({baseUrl:"/api/v2"}));const O=e=>(e?.client??D).get({url:"/admin/invite-links",...e}),P=e=>D.post({url:"/projects/{id}/tasks",...e});`, nil, nil},
+		{"a client bound twice", `const s=async t=>fetch(t.url,t),c=e=>t=>s({...t,method:e});const E=(e={})=>{let t=e;return{get:c("GET"),post:c("POST"),delete:c("DELETE"),request:s}};let D=E(T({}));D=x;const O=e=>(e?.client??D).get({url:"/admin/invite-links",...e}),P=e=>D.post({url:"/projects/{id}/tasks",...e});`, nil, nil},
+		{"a client bound twice, both from the factory", `const s=async t=>fetch(t.url,t),c=e=>t=>s({...t,method:e});const E=(e={})=>{let t=e;return{get:c("GET"),post:c("POST"),delete:c("DELETE"),request:s}};var D=E(T({}));var D=E(T({}));D=y;const O=e=>(e?.client??D).get({url:"/admin/invite-links",...e}),P=e=>D.post({url:"/projects/{id}/tasks",...e});`, nil, nil},
+		{"more than the call", `const s=async t=>fetch(t.url,t),c=e=>t=>s({...t,method:e});const E=(e={})=>{let t=e;return{get:c("GET"),post:c("POST"),delete:c("DELETE"),request:s}};const D=E(T({})).inner;const O=e=>(e?.client??D).get({url:"/admin/invite-links",...e}),P=e=>D.post({url:"/projects/{id}/tasks",...e});`, []string{"GET /admin/invite-links", "POST /projects/{x}/tasks"}, nil},
+		{"an address given to a verb", `const s=async t=>fetch(t.url,t),c=e=>t=>s({...t,method:e});const E=(e={})=>{let t=e;return{get:c("GET"),post:c("POST"),delete:c("DELETE"),request:s}};const D=E(T({baseUrl:"/api/v2"}));D.get("/admin/invite-links");D.post("/projects/list")`, nil, nil},
+		{"an interceptor that returns another request", `const s=async t=>fetch(t.url,t),c=e=>t=>s({...t,method:e});const E=(e={})=>{let t=e;return{get:c("GET"),post:c("POST"),delete:c("DELETE"),request:s}};const D=E(T({baseUrl:"/api/v2"}));const O=e=>(e?.client??D).get({url:"/admin/invite-links",...e}),P=e=>D.post({url:"/projects/{id}/tasks",...e});D.interceptors.request.use((e,t)=>{return new Request(u,e)});`, nil, nil},
+		{"an interceptor that returns what a call gives", `const s=async t=>fetch(t.url,t),c=e=>t=>s({...t,method:e});const E=(e={})=>{let t=e;return{get:c("GET"),post:c("POST"),delete:c("DELETE"),request:s}};const D=E(T({baseUrl:"/api/v2"}));const O=e=>(e?.client??D).get({url:"/admin/invite-links",...e}),P=e=>D.post({url:"/projects/{id}/tasks",...e});D.interceptors.request.use((e,t)=>{let r=e;r=wrap(e);return r});`, nil, nil},
+		{"an interceptor that returns nothing", `const s=async t=>fetch(t.url,t),c=e=>t=>s({...t,method:e});const E=(e={})=>{let t=e;return{get:c("GET"),post:c("POST"),delete:c("DELETE"),request:s}};const D=E(T({baseUrl:"/api/v2"}));const O=e=>(e?.client??D).get({url:"/admin/invite-links",...e}),P=e=>D.post({url:"/projects/{id}/tasks",...e});D.interceptors.request.use((e,t)=>{log(e)});`, nil, nil},
+		{"an interceptor that replaces the request", `const s=async t=>fetch(t.url,t),c=e=>t=>s({...t,method:e});const E=(e={})=>{let t=e;return{get:c("GET"),post:c("POST"),delete:c("DELETE"),request:s}};const D=E(T({baseUrl:"/api/v2"}));const O=e=>(e?.client??D).get({url:"/admin/invite-links",...e}),P=e=>D.post({url:"/projects/{id}/tasks",...e});D.interceptors.request.use((e,t)=>{e=new Request(u);return e});`, nil, nil},
+		{"an interceptor that returns a request made from a copy", `const s=async t=>fetch(t.url,t),c=e=>t=>s({...t,method:e});const E=(e={})=>{let t=e;return{get:c("GET"),post:c("POST"),delete:c("DELETE"),request:s}};const D=E(T({baseUrl:"/api/v2"}));const O=e=>(e?.client??D).get({url:"/admin/invite-links",...e}),P=e=>D.post({url:"/projects/{id}/tasks",...e});D.interceptors.request.use((e,t)=>{let r=e;r=new Request(u,{headers:h});return r});`, nil, nil},
+		{"an interceptor that installs another", `const s=async t=>fetch(t.url,t),c=e=>t=>s({...t,method:e});const E=(e={})=>{let t=e;return{get:c("GET"),post:c("POST"),delete:c("DELETE"),request:s}};const D=E(T({baseUrl:"/api/v2"}));const O=e=>(e?.client??D).get({url:"/admin/invite-links",...e}),P=e=>D.post({url:"/projects/{id}/tasks",...e});D.interceptors.request.use((e,t)=>{D.interceptors.request.use((x,y)=>x);return e});`, nil, nil},
+		{"an interceptor that returns in a nested function only", `const s=async t=>fetch(t.url,t),c=e=>t=>s({...t,method:e});const E=(e={})=>{let t=e;return{get:c("GET"),post:c("POST"),delete:c("DELETE"),request:s}};const D=E(T({baseUrl:"/api/v2"}));const O=e=>(e?.client??D).get({url:"/admin/invite-links",...e}),P=e=>D.post({url:"/projects/{id}/tasks",...e});D.interceptors.request.use((e,t)=>{g(()=>{return e})});`, nil, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got, res := run(t, "a.js: "+c.src)
+			if !slices.Equal(got, c.routes) {
+				t.Errorf("routes %q, want %q", got, c.routes)
+			}
+			if p := partials(res); !slices.Equal(p, c.partial) {
+				t.Errorf("partial %q, want %q", p, c.partial)
+			}
+		})
+	}
+}

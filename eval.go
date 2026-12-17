@@ -126,6 +126,8 @@ type resolver struct {
 	made           map[place]reached                    // what can be done to each instance made: see instanceUses
 	dyn            map[*file]bool                       // files with with or a direct eval: see dynamic
 	prefixIdx      map[*file]*prefixIndex               // where a base is put in front of an object's url: see prefixes
+	forwarders     map[boundName]bool                   // functions returning a client whose verbs forward their own: see forwarder
+	forwarded      map[string]bool                      // clients such a function made, by client key
 	newInsts       map[place]*instance                  // each new C(...) agreeOn reads: see madeInstance
 	framework      map[boundParam]bool                  // parameters read as the framework's own client: see frameworkClient
 	paths          map[string]bool                      // member paths the scripts assign to: see memberWritten

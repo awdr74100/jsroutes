@@ -48,6 +48,20 @@ var scaleInputs = map[string]func(n int) string{
 				return fmt.Sprintf("Y({url:'/u%d',method:'POST'});Y({path:`/p%d`,method:'PUT'});", j, j)
 			})
 	},
+	"forwarding-clients": func(n int) string {
+		// factories whose verbs forward their own, each client made once
+		// and called often, and request interceptors as long as the input
+		// on one of them: each factory and each handler is read once
+		hdr := "const s=async t=>fetch(t.url,t),c=e=>t=>s({...t,method:e});"
+		body := seqN(n, func(j int) string { return fmt.Sprintf("let r%d=e;r%d=new Request(r%d,{headers:h});", j, j+1, j) })
+		big := "const B=(e={})=>{" + seqN(n, func(j int) string { return fmt.Sprintf("let v%d=e.x%d;", j, j) }) + "return{get:c('GET'),post:c('POST')}};"
+		return hdr + big + seqN(n, func(i int) string {
+			return fmt.Sprintf("const E%d=(e={})=>{return{get:c('GET'),post:c('POST'),put:c('PUT')}};const D%d=E%d(T({}));const F%d=B(T({}));", i, i, i, i) +
+				seqN(4, func(j int) string {
+					return fmt.Sprintf("(o?.client??D%d).get({url:'/items%d/list%d',...o});D%d.post({url:'/tasks%d/done%d'});", i, i, j, i, i, j)
+				})
+		}) + "D0.interceptors.request.use((e,t)=>{" + body + fmt.Sprintf("return r%d});", n)
+	},
 	"partial-ends": func(n int) string {
 		// routes of many segments, and partial routes the end of each
 		segs := seqN(40, func(j int) string { return fmt.Sprintf("/s%d", j) })
@@ -219,6 +233,18 @@ var scaleModules = map[string]func(n int) string{
 	"icpt-named-nested": func(n int) string {
 		return "export{};" + scaleClient + seqN(n, func(i int) string { return fmt.Sprintf("api.interceptors.request.use(c%d=>{c%d.headers.a=1;", i, i) }) +
 			seqN(n, func(i int) string { return fmt.Sprintf("return c%d});", n-1-i) }) + "api.get('/i');"
+	},
+	"forwarding-shared-factory": func(n int) string {
+		// one factory as long as the input, making as many clients
+		return "const s=async t=>fetch(t.url,t),c=e=>t=>s({...t,method:e});const B=(e={})=>{" +
+			seqN(n, func(j int) string { return fmt.Sprintf("let v%d=e.x%d;", j, j) }) + "return{get:c('GET'),post:c('POST')}};" +
+			seqN(n, func(i int) string { return fmt.Sprintf("const F%d=B(T({}));", i) })
+	},
+	"icpt-request-nested": func(n int) string {
+		// handlers given a request to send, each nested in the last: each
+		// is read up to the next, not whole
+		return "export{};" + scaleClient + strings.Repeat("api.interceptors.request.use((r,o)=>{r.headers.a=1;", n) +
+			strings.Repeat("return r});", n) + "api.get('/i');"
 	},
 	"icpt-body": func(n int) string {
 		return "export{};" + scaleClient + "class S{constructor(h){this.h=h;this.h.interceptors.request.use(c=>{" + strings.Repeat("c.headers.a=c.url;", n) + "return c})}l(){return this.h.get('/i')}}new S(api).l();"

@@ -1,6 +1,7 @@
 package jsroutes
 
 import (
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -23,7 +24,7 @@ var baseKeys = map[string]bool{"baseURL": true, "baseUrl": true, "prefixUrl": tr
 func (r *resolver) clientsOf(files []*file) map[string][]string {
 	out := map[string][]string{}
 	r.poisoned = map[string]bool{}
-	r.runtime, r.tainted = map[string]bool{}, map[string]bool{}
+	r.runtime, r.tainted, r.forwarded = map[string]bool{}, map[string]bool{}, map[string]bool{}
 	parents := map[string]string{}
 	for _, f := range files {
 		for i := range len(f.ts) {
@@ -117,7 +118,9 @@ func (r *resolver) knownSender(f *file, i int) bool {
 		return false
 	}
 	if key := r.clientKeyOf(f.unitAt(at), names, at); r.clients[key] != nil || r.poisoned[key] {
-		return true
+		// a verb of a forwarding client takes the request's options, not
+		// its address: get({url}), never get(url)
+		return !r.forwarded[key] || f.at(i-1).p(":")
 	}
 	return len(names) == 1 && libraryClients[names[0]] && f.unitAt(at).owner(names[0]) == nil
 }
@@ -2200,6 +2203,13 @@ func (r *resolver) collectClient(f *file, i int, out map[string][]string, parent
 		// shares through its prototype
 		r.thisSet[r.receiver(f.unitAt(i), []string{"this", f.at(i).v}, i)] = true
 	}
+	if key := r.forwardedClient(f, i); key != "" {
+		// made by a factory whose verb methods forward their own verb to
+		// one request function: its base is what the factory makes of its
+		// options, which is not read, so its requests are partial
+		r.poisoned[key], r.runtime[key], r.forwarded[key] = true, true, true
+		return
+	}
 	key, base, w, maker := r.clientSetAt(f, i)
 	set := key != "" // set up here, not by an interceptor
 	if key == "" {
@@ -2255,8 +2265,8 @@ func (r *resolver) interceptorBase(f *file, i int) (key string, base []string, u
 		return "", nil, ""
 	}
 	recv := names[:n-3]
-	body, fn, param, ok := interceptorHandler(f, j)
-	if !ok {
+	body, fn, param, two, ok := interceptorHandler(f, j)
+	if !ok || two && !r.keepsRequest(f, fn, param) {
 		return "", nil, r.receiver(f.unitAt(i), recv, i)
 	}
 	end := f.closing(j)
@@ -2295,10 +2305,16 @@ func (r *resolver) interceptorBase(f *file, i int) (key string, base []string, u
 
 // interceptorHandler reads the function handed to use( at j: where it
 // starts, where its body opens and the name of its config parameter.
-func interceptorHandler(f *file, j int) (body, fn int, param string, ok bool) {
+func interceptorHandler(f *file, j int) (body, fn int, param string, two, ok bool) {
 	body = j + 1
 	if f.at(body).p("(") && f.at(body+1).id("function") {
 		body++ // use((function(e){...})), as a bundle writes it
+	}
+	fnKw := b2i(f.at(body).id("function"))
+	if p := body + fnKw; f.at(p).p("(") && f.at(p+1).k == kID && f.at(p+2).p(",") && f.at(p+3).k == kID && f.at(p+4).p(")") &&
+		(fnKw == 1 || f.at(p+5).p("=>")) {
+		// (request, options) => ...: a handler given a request to send
+		return body, functionBody(f, body), f.at(p + 1).v, true, true
 	}
 	switch {
 	case f.at(body).k == kID && f.at(body+1).p("=>"):
@@ -2307,9 +2323,83 @@ func interceptorHandler(f *file, j int) (body, fn int, param string, ok bool) {
 		f.at(body).id("function") && f.at(body+1).p("(") && f.at(body+2).k == kID && f.at(body+3).p(")"):
 		param = f.at(body + 1 + b2i(f.at(body).id("function"))).v
 	default:
-		return 0, 0, "", false
+		return 0, 0, "", false, false
 	}
-	return body, functionBody(f, body), param, true
+	return body, functionBody(f, body), param, false, true
+}
+
+// keepsRequest reports whether the interceptor whose body starts at fn,
+// given the request as param, sends that request's address on as it was:
+// every return gives back the request, or a request made from it - new
+// Request(request, init) - by way of names that hold nothing else. A
+// handler that returns anything else may send any address.
+func (r *resolver) keepsRequest(f *file, fn int, param string) bool {
+	if !f.at(fn).p("{") {
+		return f.at(fn).id(param) && exprEnd2(f, fn, len(f.ts)) == fn+1
+	}
+	shut := f.closing(fn)
+	// what each name of the body is assigned, by where its value starts
+	values := map[string][]int{}
+	for k := fn + 1; k < shut; k++ {
+		if r.over() || f.ts[k].id("interceptors") {
+			return false // another interceptor inside: not read, as interceptorBase does not, and each read whole would cost the square of their depth
+		}
+		if t := f.ts[k]; t.k == kID && !f.at(k-1).p(".") && f.at(k+1).p("=") {
+			if t.v == param {
+				return false // the request replaced
+			}
+			values[t.v] = append(values[t.v], k+2)
+		}
+	}
+	same := map[string]bool{param: true}
+	names := slices.Sorted(maps.Keys(values))
+	for range 3 { // a name holding a name holding the request, and no deeper
+		for _, name := range names {
+			vs := values[name]
+			if !same[name] && slices.IndexFunc(vs, func(v int) bool { return !madeFrom(f, v, same) }) < 0 {
+				same[name] = true
+			}
+		}
+	}
+	returned := false
+	for k := fn + 1; k < shut; k++ {
+		if !f.ts[k].id("return") || nestedFunction(f, k, fn) {
+			continue
+		}
+		last := k + 1
+		end := exprEnd2(f, last, shut)
+		for end < shut && f.at(end).p(",") {
+			last = end + 1 // the value of a comma expression is its last
+			end = exprEnd2(f, last, shut)
+		}
+		if end != last+1 || !same[f.at(last).v] || f.at(last).k != kID {
+			return false
+		}
+		returned = true
+	}
+	return returned
+}
+
+// madeFrom reports whether the value at v is a name of same, or new
+// Request(x, ...) with x one of them: the same address.
+func madeFrom(f *file, v int, same map[string]bool) bool {
+	end := exprEnd2(f, v, len(f.ts))
+	if f.at(v).k == kID && same[f.at(v).v] && end == v+1 {
+		return true
+	}
+	return f.at(v).id("new") && f.at(v+1).id("Request") && f.at(v+2).p("(") && f.at(v+3).k == kID && same[f.at(v+3).v] &&
+		(f.at(v+4).p(",") || f.at(v+4).p(")")) && int(f.pair[v+2]) == end-1
+}
+
+// nestedFunction reports whether k is inside a function nested in the
+// one whose body opens at fn.
+func nestedFunction(f *file, k, fn int) bool {
+	for e := int(f.encl[k]); e > fn; e = int(f.encl[e]) {
+		if f.ts[e].p("{") && (f.at(e-1).p("=>") || f.at(e-1).p(")") && f.at(int(f.pair[e-1])-1).id("function")) {
+			return true
+		}
+	}
+	return false
 }
 
 // configWrite reads a write to the interceptor's config at k: c.name = or
@@ -3130,4 +3220,155 @@ func guard(f *file, i int, req string) ([]string, bool) {
 		}
 	}
 	return skip, q >= 0 && len(skip) > 0
+}
+
+// forwardedClient returns the key of the client named at i where it is
+// bound to what a verb-forwarding factory returns, D = make(...), and ""
+// otherwise. A name bound more than once has no key (receiver).
+func (r *resolver) forwardedClient(f *file, i int) string {
+	if f.at(i-1).p(".") || f.at(i-1).p("?.") || !f.at(i+1).p("=") || f.at(i+2).k != kID || !f.at(i+3).p("(") {
+		return ""
+	}
+	u := f.unitAt(i)
+	end := exprEnd2(f, i+2, len(f.ts))
+	if int(f.pair[i+3]) != end-1 {
+		return "" // the call is not the whole value: make(...).x, make(...) || y
+	}
+	if !r.forwarder(u, f.ts[i+2].v) {
+		return ""
+	}
+	return r.clientKey(f, u, i)
+}
+
+// forwarder reports whether name, used in u, is a function the scripts
+// bind once that returns an object whose HTTP verb methods each forward
+// their own verb to one request function: {get: c("GET"), post:
+// c("POST")}, where c = m => o => send({...o, method: m}). Such an object
+// is an HTTP client, whatever it is called. Each binding is read once.
+func (r *resolver) forwarder(u *unit, name string) bool {
+	o := u.owner(name)
+	if o == nil {
+		return false
+	}
+	key := boundName{o, name}
+	if v, ok := r.forwarders[key]; ok {
+		return v
+	}
+	if r.forwarders == nil {
+		r.forwarders = map[boundName]bool{}
+	}
+	r.forwarders[key] = false // until it is found to be one
+	sp, ok := o.names[name]
+	if !ok {
+		return false
+	}
+	f := o.f
+	body := arrowBody(f, sp.lo, sp.hi)
+	if body < 0 {
+		return false
+	}
+	shut := f.closing(body)
+	for k := body + 1; k < shut; k++ {
+		if r.over() {
+			return false
+		}
+		if f.ts[k].id("return") && int(f.encl[k]) == body && f.at(k+1).p("{") && r.forwardingObject(f, k+1) {
+			r.forwarders[key] = true
+			return true
+		}
+	}
+	return false
+}
+
+// arrowBody returns where the block of the arrow function written at
+// lo..hi starts - (a, b) => { or a => { - or -1.
+func arrowBody(f *file, lo, hi int) int {
+	k := lo
+	if f.at(k).id("async") {
+		k++
+	}
+	switch {
+	case f.at(k).p("("):
+		k = int(f.pair[k]) + 1
+	case f.at(k).k == kID:
+		k++
+	default:
+		return -1
+	}
+	if k <= lo || !f.at(k).p("=>") || !f.at(k+1).p("{") || f.closing(k+1) != hi-1 {
+		return -1
+	}
+	return k + 1
+}
+
+// forwardingObject reports whether the object literal at open has two
+// HTTP verb methods or more, each the same function called with its own
+// verb - get: c("GET") - and that function forwards the verb it is given
+// as the method of the one request it makes.
+func (r *resolver) forwardingObject(f *file, open int) bool {
+	shut := f.closing(open)
+	callee, verbs := "", 0
+	for k := open + 1; k < shut; k = exprEnd2(f, k, shut) + 1 {
+		key, v := f.at(k), f.at(k+2)
+		if key.k != kID || methods[key.v] == "" || key.v != strings.ToLower(key.v) || !f.at(k+1).p(":") {
+			continue
+		}
+		if v.k != kID || !f.at(k+3).p("(") || f.at(k+4).k != kStr || !f.at(k+5).p(")") ||
+			methods[f.at(k+4).v] != methods[key.v] || exprEnd2(f, k+2, shut) != k+6 {
+			return false // a verb that is something else: not this kind of object
+		}
+		if callee != "" && v.v != callee {
+			return false
+		}
+		callee = v.v
+		verbs++
+	}
+	return verbs >= 2 && forwardsVerb(f, f.unitAt(open), callee)
+}
+
+// forwardsVerb reports whether name, used in u, is bound once to
+// m => o => send({...o, method: m}): a function given a verb that
+// returns one making a request with that verb as its method.
+func forwardsVerb(f *file, u *unit, name string) bool {
+	o := u.owner(name)
+	if o == nil || o.f != f {
+		return false
+	}
+	sp, ok := o.names[name]
+	if !ok {
+		return false
+	}
+	verb, k := arrowParam(f, sp.lo)
+	if verb == "" {
+		return false
+	}
+	if _, k = arrowParam(f, k); k < 0 {
+		return false
+	}
+	if f.at(k).k != kID || !f.at(k+1).p("(") || !f.at(k+2).p("{") || int(f.pair[k+1]) != sp.hi-1 {
+		return false // not one call made at once, with one options object
+	}
+	shut := f.closing(k + 2)
+	for j := k + 3; j < shut; j = exprEnd2(f, j, shut) + 1 {
+		if f.at(j).id("method") && f.at(j+1).p(":") && f.at(j+2).id(verb) && j+3 == exprEnd2(f, j, shut) {
+			return true
+		}
+	}
+	return false
+}
+
+// arrowParam reads one parameter and the arrow after it at k - m => or
+// (m) =>, async allowed before - and returns the parameter's name and
+// where the arrow's body starts; "" and -1 for any other form.
+func arrowParam(f *file, k int) (string, int) {
+	if f.at(k).id("async") {
+		k++
+	}
+	if f.at(k).p("(") && f.at(k+1).k == kID && f.at(k+2).p(")") && f.at(k+3).p("=>") {
+		return f.at(k + 1).v, k + 4
+	}
+	if f.at(k).k == kID && f.at(k+1).p("=>") {
+		return f.at(k).v, k + 2
+	}
+	return "", -1
 }

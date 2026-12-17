@@ -188,7 +188,9 @@ Headers you give are only ever sent to the page's own site.
 - **HTTP clients:** `fetch`, `XMLHttpRequest`, axios and redaxios, ky,
   ofetch and `$fetch`, wretch, superagent, jQuery, Angular `HttpClient`,
   openapi-fetch, RTK Query, tRPC, GraphQL
-  clients, `EventSource`, `WebSocket`, `sendBeacon`, and forms - in the
+  clients, a client object whose verb methods each forward their own verb
+  to one request function (`get: c("GET")`, as generated API clients
+  write it), `EventSource`, `WebSocket`, `sendBeacon`, and forms - in the
   page's HTML and those a script renders; a request object made with its
   method (`new FetchRequest("post", url)`, as Rails' request.js writes it)
   where the scripts define the class and it sends.
@@ -207,7 +209,10 @@ in front of a path - a client created with a base it cannot read, or a
 value it cannot read joined to a path that starts with `/` or with a word
 and `/` - and sends it with something known to send requests: `fetch`,
 `XMLHttpRequest`, a call given the request's method, a client a factory
-made, an HTTP library's global. Where more than the base is unknown - an
+made, an HTTP library's global. A client object whose verb methods forward
+their own verb to one request function takes its base from the function
+that makes it, which is not read: its requests (`client.get({url})`) are
+printed with `{base}`. Where more than the base is unknown - an
 interceptor that rewrites a request's URL or method, a word joined to a
 value (`size + "px"`), a `get` of an object that may be a cache, a form
 or a client handed in from outside - the route is left out, and its path
@@ -223,7 +228,7 @@ written independently of jsroutes:
 | [`realworld`](bench/realworld) | 15 front ends of one app (React, Next.js, Angular with and without SSR, Vue 2 & 3, Svelte, TanStack Start, React Router 7 & 8, Nuxt 3, SolidStart, Qwik, Astro), truth from their source | 57 / 122 paths | **122 / 122 paths, 192 / 194 with the right method**, 5 routes not in the API |
 | [`wrappers`](bench/wrappers) | 11 open-source front ends whose API client is a class or an object of their own, truth from their source | — | **124 / 216 with the right method, 0 printed with a wrong base** |
 | [`clients`](bench/clients) | one module per HTTP client library, built with Vite 8 and webpack 5 | — | **36–37 / 38 with the right method** |
-| [`apps`](bench/apps) | 19 open-source apps in Docker, read from their live page, truth from their own OpenAPI documents | 1197 / 2882 paths | **1536 / 2882 paths, 1013 / 3803 routes with the right method** |
+| [`apps`](bench/apps) | 19 open-source apps in Docker, read from their live page, truth from their own OpenAPI documents | 1197 / 2882 paths | **1536 / 2882 paths, 1114 / 3803 routes with the right method** |
 
 The `apps` numbers are a lower bound: a front end rarely calls every
 endpoint its server has. Some apps learn their API base only at run time;
