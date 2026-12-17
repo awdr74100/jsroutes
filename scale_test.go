@@ -272,7 +272,9 @@ var scaleModules = map[string]func(n int) string{
 // size does, on any machine: eight times the input may take at most 24
 // times as long - eight is linear, sixty-four quadratic - and with a
 // deadline of 100 ms an input of up to a megabyte returns within twice
-// that, the least of three runs. Each size is
+// that, the least of three runs, or, on a runner too throttled for the
+// wall clock to mean that, within half the time the same input takes
+// with no deadline, measured straight after it. Each size is
 // timed as the least of three runs, each after a collection, the first
 // size after a warm-up, and n is grown until that least time is 50 ms, so
 // that a coarse clock, a collection or a busy runner does not decide.
@@ -331,12 +333,33 @@ func TestResolve_Scales(t *testing.T) {
 				m /= 2
 			}
 			src := in.form + in.g(m)
+			// A throttled runner stretches the step between two deadline
+			// checks, so the wall-clock bound alone can fail a reader that
+			// stops at the first check after the deadline: many-args once
+			// returned 1.63s after 100ms on a release runner whose
+			// unbounded run at the same size, measured before, took 0.63s.
+			// So an overrun is judged against the same input with no
+			// deadline, measured straight after it, while the runner is in
+			// the same state: stopping at the deadline returns in a small
+			// part of that time however slow the runner is, and a step that
+			// never checks the deadline returns in about all of it.
 			d := time.Duration(1 << 62)
+			var u time.Duration
+			stopped := false
 			for range 3 {
 				d = min(d, run(src, 100*time.Millisecond))
+				if d <= 200*time.Millisecond {
+					stopped = true
+					break
+				}
+				u = run(src, time.Minute)
+				if 2*d <= u {
+					stopped = true
+					break
+				}
 			}
-			if d > 200*time.Millisecond {
-				t.Errorf("returned %v after a deadline of 100ms, at n=%d", d, m)
+			if !stopped {
+				t.Errorf("returned %v after a deadline of 100ms, at n=%d, against %v with no deadline", d, m, u)
 			}
 		})
 	}
