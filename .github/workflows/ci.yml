@@ -39,7 +39,7 @@ jobs:
           persist-credentials: false
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
-          version: v2.20.6
+          version: v2.20.7
           args: check
 
   # The scripts a target serves are read the same everywhere; what differs

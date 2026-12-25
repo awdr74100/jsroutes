@@ -2,7 +2,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "axios": "1.22.0",
+    "axios": "1.23.0",
     "graphql-request": "7.4.0",
     "jquery": "4.1.0",
     "ky": "2.3.0",
@@ -10,11 +10,11 @@
     "openapi-fetch": "0.17.0",
     "redaxios": "0.5.1",
     "superagent": "10.4.2",
-    "wretch": "3.1.0"
+    "wretch": "3.1.2"
   },
   "devDependencies": {
-    "vite": "8.4.4",
-    "webpack": "5.113.0",
-    "webpack-cli": "7.3.3"
+    "vite": "8.4.6",
+    "webpack": "5.114.3",
+    "webpack-cli": "7.3.4"
   }
 }
